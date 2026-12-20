@@ -46,7 +46,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        ndk { abiFilters += listOf("arm64-v8a") }
+        ndk { abiFilters += providers.gradleProperty("stenografAbis").getOrElse("arm64-v8a").split(",").map { it.trim() }.filter { it.isNotEmpty() } }
     }
     androidResources { noCompress += listOf("pack") }
     signingConfigs {
@@ -103,6 +103,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("org.commonmark:commonmark:0.24.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.20")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.31.0")

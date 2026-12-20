@@ -28,10 +28,11 @@ object Exporter {
 
     fun build(t: Transcript, kind: ExportKind): ExportContent {
         val base = "${dateFmt.format(Instant.ofEpochMilli(t.createdAt))}_${sanitize(t.title)}"
+        val display = displayBody(t).trim()
         val body = when (kind) {
-            ExportKind.TEXT_MD -> "# ${t.title}\n\n${displayBody(t)}\n"
+            ExportKind.TEXT_MD -> if (display.startsWith("# ")) "$display\n" else "# ${t.title}\n\n$display\n"
             ExportKind.ORIGINAL_MD -> t.originalText.trim() + "\n"
-            ExportKind.TEXT_TXT -> displayBody(t).trim() + "\n"
+            ExportKind.TEXT_TXT -> display + "\n"
             ExportKind.ORIGINAL_TXT -> t.originalText.trim() + "\n"
             ExportKind.SRT -> BatchTranscriber.toSrt(t.segments)
         }

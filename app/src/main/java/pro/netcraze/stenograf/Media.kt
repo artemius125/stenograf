@@ -1,4 +1,4 @@
-package pro.netcraze.stenograf
+﻿package pro.netcraze.stenograf
 
 import android.content.ContentValues
 import android.content.Context
@@ -65,7 +65,7 @@ object AudioExtractor {
             }
             if (!ReturnCode.isSuccess(returnCode) || !outFile.isFile || outFile.length() < 2) {
                 val raw = runCatching { s?.output.orEmpty() }.getOrElse { "" }
-                android.util.Log.e("StenografFfmpeg", "raw=${raw.take(600)}")
+                android.util.Log.w("StenografMedia", "ffmpeg: ${raw.replace(Regex("/[^\\s:]+"), "[path]").take(300)}")
                 throw MediaException(humanError(raw))
             }
             return Extracted(outFile.length(), android.os.SystemClock.elapsedRealtime() - began)

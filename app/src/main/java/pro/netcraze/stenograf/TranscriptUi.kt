@@ -396,13 +396,23 @@ fun TranscriptScreen(
                         }
                     }
                     item {
+                        val body = Exporter.displayBody(t)
                         SelectionContainer {
-                            Text(
-                                Exporter.displayBody(t),
-                                style = MaterialTheme.typography.bodyLarge,
-                                lineHeight = 26.sp,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            if (!t.aiText.isNullOrBlank()) {
+                                Text(
+                                    markdownText(body),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    lineHeight = 26.sp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                Text(
+                                    body,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    lineHeight = 26.sp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                     item {

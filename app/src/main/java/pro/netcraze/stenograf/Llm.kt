@@ -238,9 +238,10 @@ object LlmFormatter {
         val began = android.os.SystemClock.elapsedRealtime()
         val engineBegan = android.os.SystemClock.elapsedRealtime()
         onProgress(LlmProgress("Загрузка Gemma 4 E2B", 0, chunks.size, 0, 0, 0.0, 0))
+        val llmThreads = AppPrefs.llmThreads(ctx)
         val config = EngineConfig(
             modelPath = model.absolutePath,
-            backend = Backend.CPU(),
+            backend = Backend.CPU(llmThreads, llmThreads),
             cacheDir = File(ctx.cacheDir, "llm").apply { mkdirs() }.absolutePath,
         )
         val engine = Engine(config)
@@ -272,24 +273,29 @@ object LlmFormatter {
                 try {
                     val prompt = "Заголовок: $title\n\nОформи этот фрагмент расшифровки:\n\n$chunk"
                     onProgress(LlmProgress("Обработка фрагмента ${index + 1}/${chunks.size}", index + 1, chunks.size, totalChars, android.os.SystemClock.elapsedRealtime() - began, 0.0, totalTokensApprox, "Ожидание первого токена"))
-                    runBlocking {
-                        conversation.sendMessageAsync(prompt).collect { msg: Message ->
-                            if (cancelled()) throw CancellationException("Отменено")
-                            val piece = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
-                            if (piece.isNotEmpty()) {
-                                if (firstTokenMs < 0) firstTokenMs = android.os.SystemClock.elapsedRealtime() - chunkBegan
-                                out.append(piece)
-                                totalChars += piece.length
-                                val now = android.os.SystemClock.elapsedRealtime()
-                                if (out.length % progressEvery == 0 || now - lastEmit >= 350) {
-                                    lastEmit = now
-                                    val elapsed = (now - began).coerceAtLeast(1)
-                                    val tokensApprox = (out.length / 3.5).toInt()
-                                    val tps = if (firstTokenMs >= 0) tokensApprox * 1000.0 / (now - chunkBegan - firstTokenMs).coerceAtLeast(1) else 0.0
-                                    onProgress(LlmProgress("Генерация ${index + 1}/${chunks.size}", index + 1, chunks.size, totalChars, elapsed, tps, totalTokensApprox + tokensApprox, "Фрагмент: ${out.length} символов, первый токен ${if (firstTokenMs >= 0) firstTokenMs else 0} мс"))
+                    try {
+                        runBlocking {
+                            conversation.sendMessageAsync(prompt).collect { msg: Message ->
+                                if (cancelled()) throw CancellationException("Отменено")
+                                val piece = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
+                                if (piece.isNotEmpty()) {
+                                    if (firstTokenMs < 0) firstTokenMs = android.os.SystemClock.elapsedRealtime() - chunkBegan
+                                    out.append(piece)
+                                    totalChars += piece.length
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (out.length % progressEvery == 0 || now - lastEmit >= 350) {
+                                        lastEmit = now
+                                        val elapsed = (now - began).coerceAtLeast(1)
+                                        val tokensApprox = (out.length / 3.5).toInt()
+                                        val tps = if (firstTokenMs >= 0) tokensApprox * 1000.0 / (now - chunkBegan - firstTokenMs).coerceAtLeast(1) else 0.0
+                                        onProgress(LlmProgress("Генерация ${index + 1}/${chunks.size}", index + 1, chunks.size, totalChars, elapsed, tps, totalTokensApprox + tokensApprox, "Фрагмент: ${out.length} символов, первый токен ${if (firstTokenMs >= 0) firstTokenMs else 0} мс"))
+                                    }
                                 }
                             }
                         }
+                    } catch (e: CancellationException) {
+                        runCatching { conversation.cancelProcess() }
+                        throw e
                     }
                 } finally {
                     runCatching { conversation.close() }
@@ -323,7 +329,7 @@ object LlmFormatter {
         }
         val metrics = JSONObject().apply {
             put("model", LlmModel.MODEL_ID)
-            put("backend", "CPU")
+            put("backend", "CPU · $llmThreads потоков")
             put("chunks", chunks.size)
             put("charsIn", originalText.length)
             put("charsOut", combined.length)

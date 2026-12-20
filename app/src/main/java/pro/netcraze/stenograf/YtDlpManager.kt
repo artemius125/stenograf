@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.io.File
 
 data class VideoChoice(val label: String, val formatId: String, val ext: String, val height: Int)
-data class AudioChoice(val label: String, val formatId: String, val ext: String)
+data class AudioChoice(val label: String, val formatId: String, val ext: String, val abr: Int = 0)
 data class LinkInfo(
     val url: String,
     val title: String,
@@ -37,20 +37,46 @@ object YtDlpManager {
     fun probe(ctx: Context, url: String, cancelled: () -> Boolean = { false }): LinkInfo {
         ensureInit(ctx)
         if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
-        val request = baseRequest(url)
-            .addOption("--dump-single-json")
-            .addOption("--no-playlist")
-            .addOption("--skip-download")
-            .addOption("--no-warnings")
-            .addOption("--socket-timeout", "20")
-        val response = runCatching { YtDlp.execute(request, null) }
-            .getOrElse { e -> throw MediaException(humanError(e.message ?: "")) }
+        baseRequest(url) // проверка схемы
+        val began = android.os.SystemClock.elapsedRealtime()
+        // Библиотечный execute() умеет только скачивать, поэтому метаданные берём напрямую
+        // через встроенный Python/yt-dlp с download=false: без загрузки файла и без записи на диск.
+        val jsonText = try {
+            val py = com.chaquo.python.Python.getInstance()
+            val ytDlp = py.getModule("yt_dlp")
+            val opts = mapOf(
+                "quiet" to true, "no_warnings" to true, "noplaylist" to true,
+                "skip_download" to true, "socket_timeout" to 20, "extract_flat" to false,
+            )
+            // Chaquopy оборачивает Java Map, а yt-dlp вызывает opts.get(key, default),
+            // поэтому нужен настоящий Python dict.
+            val pyDict = py.getModule("builtins").callAttr("dict")
+            try {
+                for ((k, v) in opts) pyDict.callAttr("__setitem__", k, v)
+                val ydl = ytDlp.callAttr("YoutubeDL", pyDict)
+                try {
+                    val info = ydl.callAttr("extract_info", url.trim(), false)
+                    try {
+                        val sanitized = ydl.callAttr("sanitize_info", info)
+                        try {
+                            py.getModule("json").callAttr("dumps", sanitized).toJava(String::class.java)
+                        } finally { runCatching { sanitized.close() } }
+                    } finally { runCatching { info.close() } }
+                } finally { runCatching { ydl.close() } }
+            } finally { runCatching { pyDict.close() } }
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            val raw = e.message ?: ""
+            val human = if (raw.contains("ERROR:", true) || raw.contains("Unsupported URL", true) || raw.contains("Video unavailable", true)) humanError(raw) else humanError(raw.ifBlank { "probe failed" })
+            val safe = raw.replace(Regex("https?://\\S+"), "[url]").replace('\n', ' ').take(220)
+            AppLog.event(ctx, "E", "link_probe_failed", "type=${e.javaClass.simpleName} error=${human.take(80)} detail=$safe elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
+            throw MediaException(human)
+        }
         if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
-        if (!response.isSuccess) throw MediaException(humanError(response.errorOutput + "\n" + response.output))
-        val text = response.output.trim()
-        val start = text.indexOf('{')
+        val start = jsonText.indexOf('{')
         if (start < 0) throw MediaException("Сайт не вернул информацию о видео")
-        val json = runCatching { JSONObject(text.substring(start)) }.getOrElse { throw MediaException("Не удалось разобрать ответ сайта") }
+        val json = runCatching { JSONObject(jsonText.substring(start)) }.getOrElse { throw MediaException("Не удалось разобрать ответ сайта") }
         if (json.optString("_type") == "playlist" || (json.has("entries") && !json.has("formats"))) {
             throw MediaException("Ссылка ведёт на плейлист. Нужна ссылка на одно видео.")
         }
@@ -63,7 +89,7 @@ object YtDlpManager {
         val audio = ArrayList<AudioChoice>()
         if (formats != null) {
             val bestVideoByHeight = HashMap<Int, Pair<VideoChoice, Long>>()
-            val bestAudioByKey = LinkedHashMap<String, Pair<AudioChoice, Long>>()
+            val audioCandidates = ArrayList<Pair<AudioChoice, Int>>()
             for (i in 0 until formats.length()) {
                 val f = formats.optJSONObject(i) ?: continue
                 val id = f.optString("format_id")
@@ -73,31 +99,33 @@ object YtDlpManager {
                 if (proto.contains("m3u8") || proto.contains("dash") || proto.contains("rtmp")) continue
                 val v = f.optString("vcodec", "none")
                 val a = f.optString("acodec", "none")
+                val h = f.optInt("height", 0)
                 val size = f.optLong("filesize", 0).let { if (it > 0) it else f.optLong("filesize_approx", 0) }
-                val isVideo = v != "none" && v.isNotBlank()
-                val isAudio = a != "none" && a.isNotBlank()
-                if (isVideo && isAudio) {
-                    val h = f.optInt("height", 0)
-                    if (h in 144..2160) {
-                        val label = "${h}p · $ext" + if (size > 0) " · ${Storage.formatBytes(size)}" else ""
-                        val choice = VideoChoice(label, id, ext, h)
-                        val prev = bestVideoByHeight[h]
-                        val rank = if (ext == "mp4") 1 else 0
-                        if (prev == null || rank > (if (prev.first.ext == "mp4") 1 else 0)) bestVideoByHeight[h] = choice to size
-                    }
-                } else if (isAudio && !isVideo) {
+                val isAudioOnly = (a != "none" && a.isNotBlank()) && (v == "none" || v.isBlank())
+                val isCombined = (a != "none" && a.isNotBlank()) && (v != "none" && v.isNotBlank()) ||
+                    (v == "none" && a == "none" && h in 144..2160 && id.startsWith("url"))
+                if (isCombined && h in 144..2160) {
+                    val label = "${h}p · $ext" + if (size > 0) " · ${Storage.formatBytes(size)}" else ""
+                    val choice = VideoChoice(label, id, ext, h)
+                    val prev = bestVideoByHeight[h]
+                    val rank = if (ext == "mp4") 1 else 0
+                    if (prev == null || rank > (if (prev.first.ext == "mp4") 1 else 0)) bestVideoByHeight[h] = choice to size
+                } else if (isAudioOnly) {
                     val abr = f.optInt("abr", 0)
-                    val key = "${ext}:${if (abr > 0) abr / 32 else 0}"
-                    val label = (if (abr > 0) "${abr} кбит/с · " else "") + ext + if (size > 0) " · ${Storage.formatBytes(size)}" else ""
-                    val choice = AudioChoice(label, id, ext)
-                    val prev = bestAudioByKey[key]
-                    if (prev == null || size > prev.second) bestAudioByKey[key] = choice to size
+                    val label = (if (abr > 0) "$abr кбит/с · " else "") + ext + if (size > 0) " · ${Storage.formatBytes(size)}" else ""
+                    audioCandidates += AudioChoice(label, id, ext, abr) to abr
                 }
             }
             video += bestVideoByHeight.entries.sortedByDescending { it.key }.take(6).map { it.value.first }
-            audio += bestAudioByKey.values.sortedByDescending { it.second }.take(4).map { it.first }
+            // Лучшее аудио первым: по битрейту, при равенстве предпочитаем m4a.
+            audio += audioCandidates
+                .sortedWith(compareByDescending<Pair<AudioChoice, Int>> { it.second }.thenByDescending { if (it.first.ext == "m4a") 1 else 0 })
+                .map { it.first }
+                .distinctBy { "${it.ext}:${it.abr / 32}" }
+                .take(4)
         }
         if (audio.isEmpty()) audio += AudioChoice("Лучшее аудио", "bestaudio/best", "m4a")
+        AppLog.event(ctx, "I", "link_probe", "extractor=${extractor.take(24)} durationMs=$durationMs video=${video.size} audio=${audio.size}")
         return LinkInfo(url.trim(), title, uploader, durationMs, extractor, video, audio)
     }
 
@@ -129,9 +157,14 @@ object YtDlpManager {
             }
         }.getOrElse { e -> throw MediaException(humanError(e.message ?: "")) }
         if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
-        if (!response.isSuccess) throw MediaException(humanError(response.errorOutput + "\n" + response.output))
+        if (!response.isSuccess) {
+            val human = humanError(response.errorOutput + "\n" + response.output)
+            AppLog.event(ctx, "E", "link_download_failed", "error=${human.take(80)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
+            throw MediaException(human)
+        }
         val file = outDir.listFiles()?.firstOrNull { it.isFile && it.length() > 0 }
             ?: throw MediaException("Сайт не отдал файл для скачивания")
+        AppLog.event(ctx, "I", "link_downloaded", "bytes=${file.length()} ext=${file.extension} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
         return DownloadOutcome(file, formatId, file.extension, android.os.SystemClock.elapsedRealtime() - began)
     }
 
@@ -148,7 +181,7 @@ object YtDlpManager {
             r.contains("live event") || r.contains("premieres") && r.contains("live") -> "Прямые трансляции пока не поддерживаются"
             r.contains("playlist") -> "Нужна ссылка на одно видео, без плейлиста"
             r.contains("drm") || r.contains("protected") -> "Видео защищено DRM и не может быть скачано"
-            r.contains("timed out") || r.contains("timeout") || r.contains("network") || r.contains("unable to download webpage") || r.contains("getaddrinfo") || r.contains("connection") ->
+            r.contains("timed out") || r.contains("timeout") || r.contains("network") || r.contains("unable to download webpage") || r.contains("getaddrinfo") || r.contains("connection") || r.contains("failed to resolve") || r.contains("resolve") || r.contains("name or service") ->
                 "Нет связи с сайтом. Проверьте интернет и повторите"
             r.contains("http error 403") || r.contains("forbidden") -> "Сайт отклонил запрос (403). Возможно, нужны cookies"
             r.contains("http error 429") || r.contains("too many requests") -> "Сайт временно ограничил запросы. Повторите позже"

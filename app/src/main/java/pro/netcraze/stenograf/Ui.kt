@@ -178,6 +178,28 @@ fun StenografApp(activity: MainActivity) {
             linkInitial = url; linkAutoProbe = true; showLink = true
         }
     }
+    LaunchedEffect(activity.debugFormatId, reconciled) {
+        if (!reconciled) return@LaunchedEffect
+        val id = activity.debugFormatId
+        if (id != null) {
+            activity.debugFormatId = null
+            selectedId = id; screen = "transcript"
+            Processor.submitFormat(ctx, id)
+        }
+    }
+    LaunchedEffect(activity.debugLink, reconciled) {
+        if (!reconciled) return@LaunchedEffect
+        val link = activity.debugLink
+        if (link != null) {
+            activity.debugLink = null
+            val info = LinkInfo(
+                url = link.url, title = link.title, uploader = "debug", durationMs = 0, extractor = "debug",
+                video = emptyList(), audio = listOf(AudioChoice("debug", link.formatId, link.ext)),
+            )
+            Processor.submitLink(ctx, info, link.action, link.formatId, link.ext)
+            screen = "home"
+        }
+    }
 
     BackHandler(enabled = screen in listOf("transcript", "logs", "licenses")) {
         when (screen) {
@@ -289,19 +311,21 @@ fun HomeScreen(
                             onClick = onPickFile, enabled = !busy,
                             modifier = Modifier.weight(1f).height(50.dp),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         ) {
-                            Icon(painterResource(R.drawable.ic_file), null, Modifier.size(19.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Файл или видео", maxLines = 1)
+                            Icon(painterResource(R.drawable.ic_file), null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Файл или видео", maxLines = 1, fontSize = 14.sp, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = onOpenLink, enabled = !busy,
                             modifier = Modifier.weight(1f).height(50.dp),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                         ) {
-                            Icon(painterResource(R.drawable.ic_link), null, Modifier.size(19.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Ссылка", maxLines = 1)
+                            Icon(painterResource(R.drawable.ic_link), null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Ссылка", maxLines = 1, fontSize = 14.sp, softWrap = false)
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -403,7 +427,9 @@ fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onC
                 val dir = Storage.transcriptDir(ctx, item.id)
                 val f = if (item.hasAi) File(dir, "structured.md") else File(dir, "formatted.md")
                 val text = if (f.isFile) f.readText(Charsets.UTF_8) else File(dir, "original.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else "" }
-                text.replace(Regex("\\s+"), " ").trim().take(130)
+                text.replace(Regex("(?m)^#{1,6}\\s*"), "")
+                    .replace(Regex("[*_`>#]+"), "")
+                    .replace(Regex("\\s+"), " ").trim().take(130)
             }.getOrDefault("")
         }
     }
@@ -589,8 +615,9 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                     SettingRow("Модель", "Gemma 4 E2B IT · LiteRT‑LM")
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        if (llmInstalled) "Установлена · 2.48 ГБ · запуск на CPU, только по кнопке «Оформить»."
-                        else "Не установлена. Нужна только для кнопки «Оформить»: абзацы, заголовки, списки, чистка оговорок. Оригинал не изменяется.",
+                        if (llmInstalled) "Установлена · 2.48 ГБ · CPU, ${AppPrefs.llmThreads(ctx)} потока. Запускается только кнопкой «Оформить», в фоне. На этом телефоне ориентир ~2–4 ток/с: короткая заметка ≈ 1–2 мин, длинная запись — заметно дольше."
+                        else if (storage.llm > 0) "Загрузка не завершена: ${Storage.formatBytes(storage.llm)}. Можно продолжить с того же места или удалить частичный файл."
+                        else "Не установлена. Нужна только для кнопки «Оформить»: абзацы, заголовки, списки, чистка оговорок. Оригинал не изменяется. На CPU телефона оформление идёт со скоростью несколько токенов в секунду.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
@@ -608,6 +635,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                     } else if (!llmInstalled) {
                         Button(
                             onClick = {
+                                if (Processor.busy) { toast(ctx, "Дождитесь окончания обработки"); return@Button }
                                 llmCancel.set(false); llmBusy = "Скачивание Gemma 4 E2B"; llmProgress = 0L to LlmModel.EXPECTED_BYTES
                                 scope.launch {
                                     val err = withContext(Dispatchers.IO) {
@@ -619,17 +647,32 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
-                        ) { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Скачать модель · 2.48 ГБ") }
+                        ) { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (storage.llm > 0) "Продолжить скачивание Gemma" else "Скачать модель · 2.48 ГБ") }
                         Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = { importLlm.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) { Text("Импортировать файл .litertlm") }
+                        if (storage.llm > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { LlmModel.delete(ctx) }
+                                        llmInstalled = LlmModel.isInstalled(ctx); llmVersion++; storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
+                                        toast(ctx, "Частичная загрузка удалена")
+                                    }
+                                },
+                                enabled = !Processor.busy, modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Удалить незавершённую загрузку") }
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        OutlinedButton(onClick = { if (Processor.busy) toast(ctx, "Дождитесь окончания обработки") else importLlm.launch(arrayOf("*/*")) }, enabled = !Processor.busy, modifier = Modifier.fillMaxWidth()) { Text("Импортировать файл .litertlm") }
                     } else {
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
+                                    if (Processor.busy) { toast(ctx, "Дождитесь окончания обработки"); return@launch }
                                     withContext(Dispatchers.IO) { LlmModel.delete(ctx) }
                                     llmInstalled = LlmModel.isInstalled(ctx); llmVersion++; Processor.bump(); toast(ctx, "Модель Gemma удалена")
                                 }
                             },
+                            enabled = !Processor.busy,
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text("Удалить модель Gemma") }
                     }

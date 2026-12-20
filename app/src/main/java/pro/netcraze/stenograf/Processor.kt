@@ -203,6 +203,7 @@ object Processor {
     ) {
         workDir.mkdirs()
         TranscriptStore.updateStatus(ctx, transcriptId, "processing")
+        bump()
         val metrics = JSONObject()
         var extractMs = 0L
         var downloadMs = 0L
@@ -251,23 +252,19 @@ object Processor {
             extract = AudioExtractor.extractPcm(ctx, inputArg, pcmFile, cancelled)
         } else {
             val parsed = Uri.parse(inputArg)
-            val pfd = if (parsed.scheme == "content") {
-                ctx.contentResolver.openFileDescriptor(parsed, "r") ?: throw MediaException("Не удалось открыть выбранный файл")
-            } else null
-            try {
-                val arg = if (pfd != null) {
-                    "/proc/self/fd/${pfd.fd}"
-                } else {
-                    // file:// из другого приложения: копируем в рабочий каталог, чтобы FFmpeg не зависел от FUSE-пути.
-                    val ext = inputArg.substringAfterLast('.', "").lowercase().takeIf { it.length in 1..8 && it.all { c -> c.isLetterOrDigit() } } ?: "bin"
-                    val local = File(workDir, "input.$ext")
-                    java.io.FileInputStream(inputArg).use { src -> local.outputStream().use { dst -> src.copyTo(dst, 1 shl 16) } }
-                    local.absolutePath
-                }
-                extract = AudioExtractor.extractPcm(ctx, arg, pcmFile, cancelled)
-            } finally {
-                runCatching { pfd?.close() }
+            // Копируем исходник в рабочий каталог: FFmpegKit на Android не открывает content:// и /proc/self/fd напрямую,
+            // а для file:// путь может быть недоступен из-за scoped storage. Оригинал пользователя не изменяется.
+            val ext = req.sourceName.substringAfterLast('.', "").lowercase()
+                .takeIf { it.length in 1..8 && it.all { c -> c.isLetterOrDigit() } } ?: "bin"
+            val local = File(workDir, "input.$ext")
+            if (parsed.scheme == "content") {
+                val stream = ctx.contentResolver.openInputStream(parsed) ?: throw MediaException("Не удалось открыть выбранный файл")
+                stream.use { src -> local.outputStream().use { dst -> src.copyTo(dst, 1 shl 16) } }
+            } else {
+                java.io.FileInputStream(inputArg).use { src -> local.outputStream().use { dst -> src.copyTo(dst, 1 shl 16) } }
             }
+            if (cancelled()) throw CancellationException("Отменено")
+            extract = AudioExtractor.extractPcm(ctx, local.absolutePath, pcmFile, cancelled)
         }
         extractMs = extract.elapsedMs
         metrics.put("extractMs", extractMs).put("pcmBytes", extract.pcmBytes)
@@ -346,6 +343,7 @@ object Processor {
         val sourceText = t.formattedText.ifBlank { t.originalText }
         if (sourceText.isBlank()) throw MediaException("В расшифровке нет текста")
         TranscriptStore.updateStatus(ctx, transcriptId, "formatting")
+        bump()
         try {
             val result = LlmFormatter.format(ctx, sourceText, t.title, { p ->
                 val progress = if (p.chunks > 0) p.chunkIndex.toFloat() / p.chunks else null

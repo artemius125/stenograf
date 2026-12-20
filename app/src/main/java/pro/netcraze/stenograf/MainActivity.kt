@@ -18,6 +18,9 @@ import java.util.regex.Pattern
 class MainActivity : ComponentActivity() {
     var sharedUrl by mutableStateOf<String?>(null)
     var sharedUri by mutableStateOf<Uri?>(null)
+    var debugFormatId by mutableStateOf<String?>(null)
+    data class DebugLink(val url: String, val title: String, val action: String, val formatId: String, val ext: String)
+    var debugLink by mutableStateOf<DebugLink?>(null)
     private var askedNotifications = false
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -40,6 +43,20 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        if (BuildConfig.DEBUG) {
+            intent.getStringExtra("debug_format_id")?.let { debugFormatId = it }
+            intent.getStringExtra("debug_url")?.let { sharedUrl = it }
+            intent.getStringExtra("debug_file")?.let { sharedUri = Uri.parse(it) }
+            intent.getStringExtra("debug_link_url")?.let { u ->
+                debugLink = DebugLink(
+                    url = u,
+                    title = intent.getStringExtra("debug_link_title") ?: "Проверка ссылки",
+                    action = intent.getStringExtra("debug_link_action") ?: "TRANSCRIBE",
+                    formatId = intent.getStringExtra("debug_link_format") ?: "bestaudio/best",
+                    ext = intent.getStringExtra("debug_link_ext") ?: "m4a",
+                )
+            }
+        }
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val type = intent.type.orEmpty()
