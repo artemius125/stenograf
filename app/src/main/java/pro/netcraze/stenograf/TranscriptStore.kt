@@ -21,7 +21,9 @@ data class TranscriptSummary(
     val sourceType: String,
     val sourceName: String,
     val status: String,
-    val hasAi: Boolean,
+    val aiState: String,   // none | partial | done
+    val aiDone: Int,
+    val aiTotal: Int,
     val error: String?,
 )
 
@@ -37,14 +39,17 @@ data class Transcript(
     val originalText: String,
     val formattedText: String,
     val aiText: String?,
+    val aiState: String,
+    val aiDone: Int,
+    val aiTotal: Int,
     val segments: List<AsrSegment>,
     val metrics: JSONObject,
     val error: String?,
 ) {
-    fun summary() = TranscriptSummary(id, title, createdAt, durationMs, sourceType, sourceName, status, !aiText.isNullOrBlank(), error)
+    fun summary() = TranscriptSummary(id, title, createdAt, durationMs, sourceType, sourceName, status, aiState, aiDone, aiTotal, error)
 }
 
-private class Db(ctx: Context) : SQLiteOpenHelper(ctx, "transcripts.db", null, 1) {
+private class Db(ctx: Context) : SQLiteOpenHelper(ctx, "transcripts.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE transcripts(
@@ -57,49 +62,72 @@ private class Db(ctx: Context) : SQLiteOpenHelper(ctx, "transcripts.db", null, 1
                 status TEXT NOT NULL,
                 has_ai INTEGER NOT NULL DEFAULT 0,
                 search_text TEXT NOT NULL DEFAULT '',
-                error TEXT
+                error TEXT,
+                ai_state TEXT NOT NULL DEFAULT 'none',
+                ai_done INTEGER NOT NULL DEFAULT 0,
+                ai_total INTEGER NOT NULL DEFAULT 0
             )"""
         )
         db.execSQL("CREATE INDEX idx_transcripts_created ON transcripts(created_at DESC)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE transcripts ADD COLUMN ai_state TEXT NOT NULL DEFAULT 'none'")
+            db.execSQL("ALTER TABLE transcripts ADD COLUMN ai_done INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE transcripts ADD COLUMN ai_total INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE transcripts SET ai_state='done' WHERE has_ai=1")
+        }
+    }
 }
 
 object TranscriptStore {
     private const val MAX_SEARCH_CHARS = 600_000
+    private const val SUMMARY_COLUMNS =
+        "id,title,created_at,duration_ms,source_type,source_name,status,error,ai_state,ai_done,ai_total"
 
     @Volatile private var helper: Db? = null
     private fun open(ctx: Context): Db = helper ?: synchronized(this) { helper ?: Db(ctx.applicationContext).also { helper = it } }
+
+    private fun readSummary(c: android.database.Cursor) = TranscriptSummary(
+        id = c.getString(0), title = c.getString(1), createdAt = c.getLong(2),
+        durationMs = c.getLong(3), sourceType = c.getString(4), sourceName = c.getString(5),
+        status = c.getString(6), error = if (c.isNull(7)) null else c.getString(7),
+        aiState = normalizeAiState(c.getString(8)),
+        aiDone = c.getInt(9), aiTotal = c.getInt(10),
+    )
+
+    private fun normalizeAiState(s: String?): String = when (s) {
+        "done", "partial" -> s
+        else -> "none"
+    }
 
     fun list(ctx: Context, query: String = ""): List<TranscriptSummary> {
         val db = open(ctx).readableDatabase
         val out = ArrayList<TranscriptSummary>()
         val q = query.trim().lowercase(Locale.ROOT)
         val cursor = if (q.isEmpty()) {
-            db.rawQuery("SELECT id,title,created_at,duration_ms,source_type,source_name,status,has_ai,error FROM transcripts ORDER BY created_at DESC", null)
+            db.rawQuery("SELECT $SUMMARY_COLUMNS FROM transcripts ORDER BY created_at DESC", null)
         } else {
             val words = q.split(Regex("\\s+")).filter { it.isNotEmpty() }.take(8)
             val clause = words.joinToString(" AND ") { "search_text LIKE ? ESCAPE '\\'" }
             val args = words.map { "%" + it.replace("\\\\", "\\\\\\\\").replace("%", "\\\\%").replace("_", "\\\\_") + "%" }.toTypedArray()
             db.rawQuery(
-                "SELECT id,title,created_at,duration_ms,source_type,source_name,status,has_ai,error FROM transcripts WHERE $clause ORDER BY created_at DESC",
+                "SELECT $SUMMARY_COLUMNS FROM transcripts WHERE $clause ORDER BY created_at DESC",
                 args
             )
         }
         cursor.use { c ->
-            while (c.moveToNext()) {
-                out += TranscriptSummary(
-                    id = c.getString(0), title = c.getString(1), createdAt = c.getLong(2),
-                    durationMs = c.getLong(3), sourceType = c.getString(4), sourceName = c.getString(5),
-                    status = c.getString(6), hasAi = c.getInt(7) != 0, error = if (c.isNull(8)) null else c.getString(8)
-                )
-            }
+            while (c.moveToNext()) out += readSummary(c)
         }
         return out
     }
 
-    fun summary(ctx: Context, id: String): TranscriptSummary? =
-        list(ctx).firstOrNull { it.id == id }
+    fun summary(ctx: Context, id: String): TranscriptSummary? {
+        val db = open(ctx).readableDatabase
+        db.rawQuery("SELECT $SUMMARY_COLUMNS FROM transcripts WHERE id=?", arrayOf(id)).use { c ->
+            return if (c.moveToFirst()) readSummary(c) else null
+        }
+    }
 
     @Synchronized
     fun create(ctx: Context, id: String, title: String, sourceType: String, sourceName: String, status: String = "queued"): TranscriptSummary {
@@ -108,11 +136,12 @@ object TranscriptStore {
             put("id", id); put("title", title); put("created_at", now); put("duration_ms", 0)
             put("source_type", sourceType); put("source_name", sourceName); put("status", status)
             put("has_ai", 0); put("search_text", title.lowercase())
+            put("ai_state", "none"); put("ai_done", 0); put("ai_total", 0)
         }
         open(ctx).writableDatabase.insertOrThrow("transcripts", null, values)
         val dir = Storage.transcriptDir(ctx, id)
         dir.mkdirs()
-        return TranscriptSummary(id, title, now, 0, sourceType, sourceName, status, false, null)
+        return TranscriptSummary(id, title, now, 0, sourceType, sourceName, status, "none", 0, 0, null)
     }
 
     @Synchronized
@@ -146,6 +175,12 @@ object TranscriptStore {
         }
     }
 
+    private fun deleteAiArtifacts(dir: File) {
+        File(dir, "structured.md").delete()
+        File(dir, "structured.partial.md").delete()
+        Storage.deleteRecursively(File(dir, "ai"))
+    }
+
     @Synchronized
     fun saveResult(
         ctx: Context, id: String, outcome: pro.netcraze.stenograf.engine.AsrOutcome,
@@ -164,10 +199,11 @@ object TranscriptStore {
             put("segments", outcome.segments.size); put("metrics", metrics)
         }
         writeAtomic(File(dir, "meta.json"), meta.toString(1))
-        File(dir, "structured.md").delete()
+        deleteAiArtifacts(dir)
         val db = open(ctx).writableDatabase
         val updated = db.update("transcripts", ContentValues().apply {
-            put("status", "done"); put("duration_ms", outcome.durationMs); putNull("error"); put("has_ai", 0)
+            put("status", "done"); put("duration_ms", outcome.durationMs); putNull("error")
+            put("has_ai", 0); put("ai_state", "none"); put("ai_done", 0); put("ai_total", 0)
         }, "id=?", arrayOf(id))
         if (updated == 0) {
             Storage.deleteRecursively(dir)
@@ -176,29 +212,80 @@ object TranscriptStore {
         refreshSearch(ctx, id)
     }
 
+    /** Сохраняет готовый фрагмент оформления. Текст остаётся доступен, даже если задачу отменят или прервут. */
     @Synchronized
-    fun saveAi(ctx: Context, id: String, aiText: String, aiModel: String) {
+    fun saveAiProgress(ctx: Context, id: String, done: Int, total: Int, combinedText: String) {
+        val db = open(ctx).writableDatabase
+        var exists = false
+        db.rawQuery("SELECT 1 FROM transcripts WHERE id=?", arrayOf(id)).use { exists = it.moveToFirst() }
+        if (!exists) throw CancellationException("Расшифровка удалена")
+        val dir = Storage.transcriptDir(ctx, id).apply { mkdirs() }
+        writeAtomic(File(dir, "structured.partial.md"), combinedText)
+        val updated = db.update("transcripts", ContentValues().apply {
+            put("has_ai", 1); put("ai_state", "partial"); put("ai_done", done); put("ai_total", total)
+        }, "id=?", arrayOf(id))
+        if (updated == 0) throw CancellationException("Расшифровка удалена")
+        updateMeta(ctx, id) { it.put("aiPartialDone", done).put("aiPartialTotal", total) }
+        refreshSearch(ctx, id)
+    }
+
+    @Synchronized
+    fun clearAiPartial(ctx: Context, id: String) {
+        val dir = Storage.transcriptDir(ctx, id)
+        val dirExists = dir.isDirectory
+        if (dirExists) {
+            File(dir, "structured.partial.md").delete()
+            Storage.deleteRecursively(File(dir, "ai"))
+        }
+        val hasFinal = dirExists && File(dir, "structured.md").let { it.isFile && it.length() > 0 }
+        val db = open(ctx).writableDatabase
+        val values = if (hasFinal) ContentValues().apply {
+            put("ai_state", "done"); put("ai_done", 0); put("ai_total", 0); put("has_ai", 1)
+        } else ContentValues().apply {
+            put("ai_state", "none"); put("ai_done", 0); put("ai_total", 0); put("has_ai", 0)
+        }
+        db.update("transcripts", values, "id=?", arrayOf(id))
+        if (dirExists) {
+            updateMeta(ctx, id) { it.remove("aiPartialDone"); it.remove("aiPartialTotal") }
+            refreshSearch(ctx, id)
+        }
+    }
+
+    @Synchronized
+    fun saveAi(ctx: Context, id: String, aiText: String, aiModel: String, done: Int = 0, total: Int = 0) {
         val db = open(ctx).writableDatabase
         var exists = false
         db.rawQuery("SELECT 1 FROM transcripts WHERE id=?", arrayOf(id)).use { exists = it.moveToFirst() }
         if (!exists) throw CancellationException("Расшифровка удалена")
         val dir = Storage.transcriptDir(ctx, id).apply { mkdirs() }
         writeAtomic(File(dir, "structured.md"), aiText)
-        val updated = db.update("transcripts", ContentValues().apply { put("has_ai", 1); put("status", "done") }, "id=?", arrayOf(id))
+        // Сначала фиксируем готовый результат в БД, и только потом убираем partial/ai:
+        // при убийстве процесса между шагами reconcile увидит done + structured.md.
+        val updated = db.update("transcripts", ContentValues().apply {
+            put("has_ai", 1); put("ai_state", "done"); put("status", "done")
+            if (total > 0) { put("ai_done", total); put("ai_total", total) }
+        }, "id=?", arrayOf(id))
         if (updated == 0) {
             Storage.deleteRecursively(dir)
             throw CancellationException("Расшифровка удалена")
         }
-        updateMeta(ctx, id) { it.put("aiModel", aiModel).put("aiAt", System.currentTimeMillis()) }
+        File(dir, "structured.partial.md").delete()
+        Storage.deleteRecursively(File(dir, "ai"))
+        updateMeta(ctx, id) {
+            it.put("aiModel", aiModel).put("aiAt", System.currentTimeMillis())
+            it.remove("aiPartialDone"); it.remove("aiPartialTotal")
+        }
         refreshSearch(ctx, id)
     }
 
     @Synchronized
     fun clearAi(ctx: Context, id: String) {
         val dir = Storage.transcriptDir(ctx, id)
-        File(dir, "structured.md").delete()
-        updateMeta(ctx, id) { it.remove("aiModel"); it.remove("aiAt") }
-        open(ctx).writableDatabase.update("transcripts", ContentValues().apply { put("has_ai", 0) }, "id=?", arrayOf(id))
+        deleteAiArtifacts(dir)
+        updateMeta(ctx, id) { it.remove("aiModel"); it.remove("aiAt"); it.remove("aiPartialDone"); it.remove("aiPartialTotal") }
+        open(ctx).writableDatabase.update("transcripts", ContentValues().apply {
+            put("has_ai", 0); put("ai_state", "none"); put("ai_done", 0); put("ai_total", 0)
+        }, "id=?", arrayOf(id))
         refreshSearch(ctx, id)
     }
 
@@ -213,18 +300,25 @@ object TranscriptStore {
 
     fun get(ctx: Context, id: String): Transcript? {
         val db = open(ctx).readableDatabase
-        var base: TranscriptSummary? = null
-        db.rawQuery("SELECT id,title,created_at,duration_ms,source_type,source_name,status,has_ai,error FROM transcripts WHERE id=?", arrayOf(id)).use { c ->
-            if (c.moveToFirst()) base = TranscriptSummary(
-                c.getString(0), c.getString(1), c.getLong(2), c.getLong(3), c.getString(4), c.getString(5), c.getString(6), c.getInt(7) != 0, if (c.isNull(8)) null else c.getString(8)
-            )
+        var b: TranscriptSummary? = null
+        db.rawQuery("SELECT $SUMMARY_COLUMNS FROM transcripts WHERE id=?", arrayOf(id)).use { c ->
+            if (c.moveToFirst()) b = readSummary(c)
         }
-        val b = base ?: return null
+        val base = b ?: return null
         val dir = Storage.transcriptDir(ctx, id)
         val meta = runCatching { JSONObject(File(dir, "meta.json").readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
         val original = File(dir, "original.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else "" }
         val formatted = File(dir, "formatted.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else original }
-        val ai = if (b.hasAi) File(dir, "structured.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else null } else null
+        val finalFile = File(dir, "structured.md")
+        val partialFile = File(dir, "structured.partial.md")
+        val finalAi = if (finalFile.isFile && finalFile.length() > 0) finalFile.readText(Charsets.UTF_8) else null
+        val partialAi = if (partialFile.isFile && partialFile.length() > 0) partialFile.readText(Charsets.UTF_8) else null
+        val (ai, state) = when {
+            base.aiState == "done" && finalAi != null -> finalAi to "done"
+            base.aiState != "none" && partialAi != null -> partialAi to "partial"
+            finalAi != null -> finalAi to "done"
+            else -> null to "none"
+        }
         val segs = ArrayList<AsrSegment>()
         runCatching {
             val arr = JSONArray(File(dir, "segments.json").readText(Charsets.UTF_8))
@@ -234,11 +328,12 @@ object TranscriptStore {
             }
         }
         return Transcript(
-            id = b.id, title = b.title, createdAt = b.createdAt, durationMs = b.durationMs,
-            sourceType = b.sourceType, sourceName = b.sourceName,
+            id = base.id, title = base.title, createdAt = base.createdAt, durationMs = base.durationMs,
+            sourceType = base.sourceType, sourceName = base.sourceName,
             sourceUrl = if (!meta.has("sourceUrl") || meta.isNull("sourceUrl")) null else meta.optString("sourceUrl", null),
-            status = b.status, originalText = original, formattedText = formatted, aiText = ai,
-            segments = segs, metrics = meta.optJSONObject("metrics") ?: JSONObject(), error = b.error
+            status = base.status, originalText = original, formattedText = formatted, aiText = ai,
+            aiState = state, aiDone = base.aiDone, aiTotal = base.aiTotal,
+            segments = segs, metrics = meta.optJSONObject("metrics") ?: JSONObject(), error = base.error
         )
     }
 
@@ -286,6 +381,24 @@ object TranscriptStore {
         }
     }
 
+    private fun assembleFromAi(aiDir: File): Triple<String, Int, Int>? {
+        val st = runCatching { JSONObject(File(aiDir, "state.json").readText(Charsets.UTF_8)) }.getOrNull() ?: return null
+        val done = st.optInt("done", 0)
+        val total = st.optInt("chunks", 0)
+        if (done <= 0) return null
+        val parts = ArrayList<String>()
+        for (i in 0 until done) {
+            val f = File(aiDir, "chunk-%04d.md".format(i + 1))
+            if (!f.isFile || f.length() == 0L) return null
+            val t = f.readText(Charsets.UTF_8)
+            if (t.isBlank()) return null
+            parts += t
+        }
+        val combined = parts.joinToString("\n\n").trim()
+        if (combined.isBlank()) return null
+        return Triple(combined, done, total)
+    }
+
     /** Приводит хранилище в согласованное состояние после сбоя/перезапуска. Вызывать при отсутствии активной обработки. */
     @Synchronized
     fun reconcile(ctx: Context): Int {
@@ -302,13 +415,83 @@ object TranscriptStore {
         fixed += db.update("transcripts", cv, "status IN ('queued','processing')", null)
         // Папки без записи в БД.
         for (id in idsOnDisk - list(ctx).map { it.id }.toSet()) { Storage.deleteRecursively(File(dir, id)); fixed++ }
-        // Согласованность флага оформления и файла structured.md.
+        // Согласованность оформления: финальный structured.md, частичный structured.partial.md и папка ai.
         for (s in list(ctx)) {
-            val f = File(Storage.transcriptDir(ctx, s.id), "structured.md")
-            if (s.hasAi && (!f.isFile || f.length() == 0L)) {
-                fixed += db.update("transcripts", ContentValues().apply { put("has_ai", 0) }, "id=?", arrayOf(s.id))
-            } else if (!s.hasAi && f.exists()) {
-                f.delete(); fixed++
+            val tdir = Storage.transcriptDir(ctx, s.id)
+            val finalFile = File(tdir, "structured.md")
+            val partialFile = File(tdir, "structured.partial.md")
+            val aiDir = File(tdir, "ai")
+            val hasFinal = finalFile.isFile && finalFile.length() > 0
+            val hasPartial = partialFile.isFile && partialFile.length() > 0
+            var changed = false
+            fun setAi(state: String, done: Int = 0, total: Int = 0) {
+                val values = ContentValues().apply {
+                    put("ai_state", state); put("has_ai", if (state == "none") 0 else 1)
+                    put("ai_done", done); put("ai_total", total)
+                }
+                fixed += db.update("transcripts", values, "id=?", arrayOf(s.id))
+                changed = true
+            }
+            when (s.aiState) {
+                "done" -> {
+                    if (!hasFinal) {
+                        if (hasPartial) setAi("partial", s.aiDone, s.aiTotal)
+                        else { setAi("none"); partialFile.delete(); Storage.deleteRecursively(aiDir) }
+                    } else if (hasPartial || aiDir.exists()) {
+                        // Финальный текст есть; незавершённая пересборка не нужна.
+                        partialFile.delete(); Storage.deleteRecursively(aiDir); fixed++; changed = true
+                    }
+                }
+                "partial" -> {
+                    if (hasFinal) {
+                        // Процесс убит после записи structured.md, но до обновления БД: готовый текст важнее partial.
+                        setAi("done")
+                        partialFile.delete(); Storage.deleteRecursively(aiDir)
+                    } else if (!hasPartial) {
+                        val rec = if (aiDir.exists()) assembleFromAi(aiDir) else null
+                        if (rec != null) {
+                            partialFile.writeText(rec.first, Charsets.UTF_8)
+                            if (s.aiDone != rec.second || s.aiTotal != rec.third) setAi("partial", rec.second, rec.third)
+                            fixed++; changed = true
+                        } else {
+                            setAi("none"); Storage.deleteRecursively(aiDir)
+                        }
+                    } else if (aiDir.exists()) {
+                        val rec = assembleFromAi(aiDir)
+                        if (rec != null && (s.aiDone != rec.second || s.aiTotal != rec.third)) setAi("partial", rec.second, rec.third)
+                    }
+                }
+                else -> {
+                    if (hasFinal) {
+                        // Файл готового текста есть, а БД не успела обновиться — сохраняем результат.
+                        setAi("done"); partialFile.delete(); Storage.deleteRecursively(aiDir)
+                    } else {
+                        val rec = if (aiDir.exists()) assembleFromAi(aiDir) else null
+                        if (rec != null) {
+                            partialFile.writeText(rec.first, Charsets.UTF_8)
+                            setAi("partial", rec.second, rec.third)
+                        } else if (hasPartial) {
+                            // Текст цел, но state.json отсутствует: не удаляем его, продолжение начнётся заново.
+                            setAi("partial", 0, 0)
+                        } else if (aiDir.exists()) {
+                            Storage.deleteRecursively(aiDir); fixed++; changed = true
+                        }
+                    }
+                }
+            }
+            // Старый флаг has_ai держим синхронным.
+            val now = summary(ctx, s.id)
+            if (now != null) {
+                val want = if (now.aiState != "none") 1 else 0
+                val cur = db.rawQuery("SELECT has_ai FROM transcripts WHERE id=?", arrayOf(s.id)).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+                if (cur != want) { fixed += db.update("transcripts", ContentValues().apply { put("has_ai", want) }, "id=?", arrayOf(s.id)); changed = true }
+                if (changed) {
+                    updateMeta(ctx, s.id) { m ->
+                        if (now.aiState == "partial" && now.aiTotal > 0) { m.put("aiPartialDone", now.aiDone); m.put("aiPartialTotal", now.aiTotal) }
+                        else { m.remove("aiPartialDone"); m.remove("aiPartialTotal") }
+                    }
+                    refreshSearch(ctx, s.id)
+                }
             }
         }
         return fixed

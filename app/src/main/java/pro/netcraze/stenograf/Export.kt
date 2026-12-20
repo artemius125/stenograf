@@ -24,16 +24,35 @@ data class ExportContent(val fileName: String, val mime: String, val text: Strin
 object Exporter {
     private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.systemDefault())
 
-    fun displayBody(t: Transcript): String = t.aiText?.takeIf { it.isNotBlank() } ?: t.formattedText.ifBlank { t.originalText }
+    /** Читаемый оригинал GigaAM: те же слова, разбитые на абзацы по паузам. */
+    fun displayOriginal(t: Transcript): String = t.formattedText.ifBlank { t.originalText }
+
+    /** Обработанный текст, если он есть; иначе оригинал с абзацами. */
+    fun displayBody(t: Transcript): String = t.aiText?.takeIf { it.isNotBlank() } ?: displayOriginal(t)
+
+    fun markdownToPlain(md: String): String {
+        var s = md.replace("\r\n", "\n")
+        s = s.replace(Regex("(?m)^\\s{0,3}#{1,6}\\s*"), "")
+        s = s.replace(Regex("```[a-zA-Z0-9_-]*\\n?"), "")
+        s = s.replace(Regex("`([^`]*)`"), "$1")
+        s = s.replace(Regex("\\*\\*([^*\\n]+)\\*\\*"), "$1")
+        s = s.replace(Regex("__([^_\\n]+)__"), "$1")
+        s = s.replace(Regex("(?<![\\w*])\\*([^*\\n]+)\\*"), "$1")
+        s = s.replace(Regex("(?<![\\w_])_([^_\\n]+)_"), "$1")
+        s = s.replace(Regex("(?m)^\\s*[-*+]\\s+"), "• ")
+        s = s.replace(Regex("\\n{3,}"), "\n\n")
+        return s.trim()
+    }
 
     fun build(t: Transcript, kind: ExportKind): ExportContent {
         val base = "${dateFmt.format(Instant.ofEpochMilli(t.createdAt))}_${sanitize(t.title)}"
         val display = displayBody(t).trim()
+        val original = displayOriginal(t).trim()
         val body = when (kind) {
             ExportKind.TEXT_MD -> if (display.startsWith("# ")) "$display\n" else "# ${t.title}\n\n$display\n"
-            ExportKind.ORIGINAL_MD -> t.originalText.trim() + "\n"
-            ExportKind.TEXT_TXT -> display + "\n"
-            ExportKind.ORIGINAL_TXT -> t.originalText.trim() + "\n"
+            ExportKind.ORIGINAL_MD -> original + "\n"
+            ExportKind.TEXT_TXT -> (if (!t.aiText.isNullOrBlank()) markdownToPlain(display) else display) + "\n"
+            ExportKind.ORIGINAL_TXT -> original + "\n"
             ExportKind.SRT -> BatchTranscriber.toSrt(t.segments)
         }
         val suffix = when (kind) {

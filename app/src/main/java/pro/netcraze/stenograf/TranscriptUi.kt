@@ -214,10 +214,10 @@ fun LlmProgressCard(job: JobState, onCancel: () -> Unit) {
         if (job.progress != null) LinearProgressIndicator(progress = { job.progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
         else LinearProgressIndicator(Modifier.fillMaxWidth())
         Spacer(Modifier.height(10.dp))
-        DetailPair("Прошло", "${"%.1f".format(job.elapsedMs / 1000.0)} с")
-        if (job.chunks > 0) DetailPair("Фрагмент", "${job.chunkIndex} из ${job.chunks}")
-        if (job.generatedChars > 0) DetailPair("Сгенерировано", "${job.generatedChars} символов")
-        if (job.tokensPerSec > 0) DetailPair("Скорость", "${"%.1f".format(job.tokensPerSec)} ток/с (оценка)")
+        DetailPair("Прошло", "${"%.0f".format(job.elapsedMs / 1000.0)} с")
+        if (job.chunks > 0) DetailPair("Фрагмент", "${job.chunkIndex.coerceAtLeast(1)} из ${job.chunks}")
+        if (job.generatedChars > 0) DetailPair("Готово текста", "${job.generatedChars} символов")
+        if (job.tokensPerSec > 0) DetailPair("Скорость", "${"%.1f".format(job.tokensPerSec)} ток/с" + if (job.exactSpeed) "" else " (оценка)")
         if (job.detail.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(job.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -253,6 +253,9 @@ fun TranscriptScreen(
     var showEditTitle by remember { mutableStateOf(false) }
     var titleDraft by remember { mutableStateOf("") }
     var showDetails by remember { mutableStateOf(false) }
+    var showTimecodes by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var confirmRestart by remember { mutableStateOf(false) }
 
     LaunchedEffect(transcriptId, dataVersion) {
         val loadedTranscript = withContext(Dispatchers.IO) { runCatching { TranscriptStore.get(ctx, transcriptId) }.getOrNull() }
@@ -274,12 +277,19 @@ fun TranscriptScreen(
     val t = transcript
     val activeHere = job != null && job.transcriptId == transcriptId
     val formatting = activeHere && job?.kind == "format" && job.status == "running"
-    val formatError = activeHere && job?.kind == "format" && job.status in listOf("error", "cancelled")
+    val formatFailed = activeHere && job?.kind == "format" && job.status == "error"
+    val formatCancelled = activeHere && job?.kind == "format" && job.status == "cancelled"
+    val formatStopped = formatFailed || formatCancelled
     val asrActive = activeHere && job?.kind == "asr" && job.status == "running"
+    val liveText = if (formatting) job?.liveText.orEmpty() else ""
+    val hasAi = !t?.aiText.isNullOrBlank()
+    val showProcessed = hasAi || formatting
+    val processedText = if (formatting && liveText.isNotBlank()) liveText else t?.aiText.orEmpty()
+    val originalText = t?.let { Exporter.displayOriginal(it) }.orEmpty()
 
     fun copyVisible() {
         val cur = t ?: return
-        val text = if (tab == 1) cur.originalText else Exporter.displayBody(cur)
+        val text = if (tab == 1 || !showProcessed) originalText else processedText.ifBlank { originalText }
         clipboard.setText(AnnotatedString(text))
         toast(ctx, "Текст скопирован")
     }
@@ -297,6 +307,12 @@ fun TranscriptScreen(
         shareContent(Exporter.build(cur, ExportKind.TEXT_MD))
     }
 
+    fun startFormat(restart: Boolean) {
+        val cur = t ?: return
+        tab = 0
+        Processor.submitFormat(ctx, cur.id, restart)
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -306,26 +322,29 @@ fun TranscriptScreen(
                 onBack = onBack,
                 actions = {
                     if (t != null) {
-                        IconButton(onClick = { titleDraft = t.title; showEditTitle = true }) { Icon(painterResource(R.drawable.ic_edit), "Переименовать") }
-                        IconButton(onClick = { shareDefault() }) { Icon(painterResource(R.drawable.ic_share), "Поделиться") }
-                        IconButton(onClick = { showDelete = true }, enabled = !(activeHere && job?.status == "running")) { Icon(painterResource(R.drawable.ic_delete), "Удалить") }
+                        IconButton(onClick = { copyVisible() }, enabled = originalText.isNotBlank() || processedText.isNotBlank()) {
+                            Icon(painterResource(R.drawable.ic_copy), "Копировать")
+                        }
+                        IconButton(onClick = { exportKind = ExportKind.TEXT_MD; showExport = true }, enabled = originalText.isNotBlank()) {
+                            Icon(painterResource(R.drawable.ic_share), "Экспорт")
+                        }
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) { Icon(painterResource(R.drawable.ic_more), "Ещё") }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(text = { Text("Переименовать") }, onClick = {
+                                    menuOpen = false; titleDraft = t.title; showEditTitle = true
+                                })
+                                DropdownMenuItem(text = { Text("Поделиться") }, onClick = { menuOpen = false; shareDefault() })
+                                DropdownMenuItem(
+                                    text = { Text("Удалить", color = MaterialTheme.colorScheme.error) },
+                                    enabled = !(activeHere && job?.status == "running"),
+                                    onClick = { menuOpen = false; showDelete = true },
+                                )
+                            }
+                        }
                     }
                 },
             )
-        },
-        bottomBar = {
-            if (t != null) {
-                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
-                    Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = { copyVisible() }, modifier = Modifier.weight(1f).height(48.dp), shape = RoundedCornerShape(12.dp)) {
-                            Icon(painterResource(R.drawable.ic_copy), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Копировать")
-                        }
-                        Button(onClick = { showExport = true }, modifier = Modifier.weight(1f).height(48.dp), shape = RoundedCornerShape(12.dp), enabled = t.status == "done" && t.originalText.isNotBlank()) {
-                            Icon(painterResource(R.drawable.ic_share), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Экспорт")
-                        }
-                    }
-                }
-            }
         },
     ) { padding ->
         if (!loaded) {
@@ -351,13 +370,50 @@ fun TranscriptScreen(
             if (formatting && job != null) {
                 item { LlmProgressCard(job = job, onCancel = { Processor.requestCancel() }) }
             }
-            if (formatError && job != null) {
+            if (formatStopped && job != null) {
                 item {
                     SoftCard {
-                        Text("Оформление не удалось", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                        val isErr = job.status == "error"
+                        Text(
+                            if (isErr) "Оформление не удалось" else "Оформление остановлено",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (isErr) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        )
                         Spacer(Modifier.height(4.dp))
-                        Text(job.message ?: "Модель не смогла оформить текст. Оригинал не изменён.", style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.height(6.dp))
+                        Text(job.message ?: if (isErr) "Модель не смогла оформить текст. Оригинал не изменён." else "Оформление отменено.", style = MaterialTheme.typography.bodyMedium)
+                        if (t.aiState == "partial" && t.aiText != null) {
+                            Spacer(Modifier.height(6.dp))
+                            if (t.aiTotal > 0) Text("Сохранено фрагментов: ${t.aiDone} из ${t.aiTotal}. Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            else Text("Сохранён черновик оформленного текста. Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(10.dp))
+                            if (llmInstalled) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (t.aiTotal > 0 && t.aiDone < t.aiTotal) {
+                                        Button(onClick = { startFormat(false) }, enabled = !Processor.busy, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                                            Text("Продолжить")
+                                        }
+                                    }
+                                    OutlinedButton(onClick = { confirmRestart = true }, enabled = !Processor.busy, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                                        Text("Начать заново")
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Установить Gemma 4 E2B (2.48 ГБ)")
+                                }
+                            }
+                        } else if (llmInstalled) {
+                            Spacer(Modifier.height(10.dp))
+                            Button(onClick = { startFormat(false) }, enabled = !Processor.busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                                Text(if (Processor.busy) "Идёт другая задача…" else "Повторить оформление")
+                            }
+                        } else {
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                                Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Установить Gemma 4 E2B (2.48 ГБ)")
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
                         TextButton(onClick = { Processor.dismissState() }) { Text("Скрыть") }
                     }
                 }
@@ -386,67 +442,62 @@ fun TranscriptScreen(
                     }
                 }
             }
-            if (t.originalText.isNotBlank()) {
+            if (!formatting && !formatStopped && originalText.isNotBlank()) {
                 item {
-                    TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
-                        Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Текст") })
-                        Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Оригинал") })
-                    }
-                }
-                if (tab == 0) {
-                    item {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!t.aiText.isNullOrBlank()) {
+                    if (t.aiState == "partial" && hasAi) {
+                        SoftCard {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StatusPill("Оформлено частично" + if (t.aiTotal > 0) " · ${t.aiDone} из ${t.aiTotal}" else "", Terracotta)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text("Готовые фрагменты сохранены. Можно продолжить с места остановки или начать заново — оригинал не изменится.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(10.dp))
+                            if (llmInstalled) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (t.aiTotal > 0 && t.aiDone < t.aiTotal) {
+                                        Button(onClick = { startFormat(false) }, enabled = !Processor.busy, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                                            Text("Продолжить")
+                                        }
+                                    }
+                                    OutlinedButton(onClick = { confirmRestart = true }, enabled = !Processor.busy, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                                        Text("Начать заново")
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Установить Gemma 4 E2B (2.48 ГБ)")
+                                }
+                            }
+                        }
+                    } else if (t.aiState == "done" && hasAi) {
+                        SoftCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 StatusPill("Оформлено · Gemma 4 E2B", Terracotta)
-                            } else {
-                                StatusPill("Абзацы по паузам", Muted)
+                                Spacer(Modifier.weight(1f))
+                                TextButton(
+                                    onClick = { if (llmInstalled) startFormat(true) else onOpenSettings() },
+                                    enabled = !Processor.busy || !llmInstalled,
+                                ) { Text(if (llmInstalled) "Оформить заново" else "Установить Gemma") }
                             }
                         }
-                    }
-                    item {
-                        val body = Exporter.displayBody(t)
-                        SelectionContainer {
-                            if (!t.aiText.isNullOrBlank()) {
-                                Text(
-                                    markdownText(body),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    lineHeight = 26.sp,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            } else {
-                                Text(
-                                    body,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    lineHeight = 26.sp,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
-                    }
-                    item {
-                        if (!t.aiText.isNullOrBlank()) {
+                    } else {
+                        SoftCard {
+                            Text("Оформление текста", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
                             Text(
-                                "Оригинал расшифровки сохранён без изменений во вкладке «Оригинал». Модель могла убрать слова-паразиты и добавить заголовки, но не пересказывала текст.",
+                                "Gemma 4 E2B уберёт оговорки и повторы, добавит абзацы, заголовки и списки. Оригинал не изменится. Скорость — несколько токенов в секунду, длинная запись обрабатывается по фрагментам с сохранением.",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = { Processor.submitFormat(ctx, t.id) },
-                                enabled = llmInstalled && !Processor.busy,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Icon(painterResource(R.drawable.ic_sparkle), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Оформить заново") }
-                        } else {
-                            Text(
-                                "Gemma 4 E2B разобьёт поток на смысловые абзацы, добавит заголовки и списки, уберёт оговорки и повторы. Оригинал не изменится. По умолчанию оформление выключено — запускается этой кнопкой.",
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                             if (llmInstalled) {
                                 Button(
-                                    onClick = { Processor.submitFormat(ctx, t.id) },
+                                    onClick = { startFormat(false) },
                                     enabled = !Processor.busy,
                                     modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp),
-                                ) { Icon(painterResource(R.drawable.ic_sparkle), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (Processor.busy) "Идёт другая задача…" else "Оформить · Gemma 4 E2B") }
+                                ) {
+                                    Icon(painterResource(R.drawable.ic_sparkle), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+                                    Text(if (Processor.busy) "Идёт другая задача…" else "Оформить · Gemma 4 E2B")
+                                }
                             } else {
                                 OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(12.dp)) {
                                     Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Установить Gemma 4 E2B (2.48 ГБ)")
@@ -454,17 +505,118 @@ fun TranscriptScreen(
                             }
                         }
                     }
-                } else {
-                    item {
-                        SelectionContainer {
-                            Text(t.originalText, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp, modifier = Modifier.fillMaxWidth())
+                }
+            }
+            if (originalText.isNotBlank()) {
+                item {
+                    SoftCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable { showDetails = !showDetails }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(painterResource(R.drawable.ic_log), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Подробности обработки", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            Icon(painterResource(if (showDetails) R.drawable.ic_expand else R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (showDetails) {
+                            Spacer(Modifier.height(10.dp))
+                            val rows = metricRows(t)
+                            if (rows.isEmpty()) Text("Метрик пока нет", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            rows.forEach { (label, value) -> DetailPair(label, value) }
                         }
                     }
-                    if (t.segments.isNotEmpty()) {
-                        item {
-                            Spacer(Modifier.height(4.dp))
-                            Text("Таймкоды · ${t.segments.size}", style = MaterialTheme.typography.titleMedium)
+                }
+                if (t.segments.isNotEmpty()) {
+                    item {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { showTimecodes = true }) {
+                                Icon(painterResource(R.drawable.ic_clock), null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Таймкоды · ${t.segments.size}")
+                            }
                         }
+                    }
+                }
+                if (showProcessed) {
+                    item {
+                        TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
+                            Tab(
+                                selected = tab == 0,
+                                onClick = { tab = 0 },
+                                text = {
+                                    Text(
+                                        when {
+                                            formatting -> "Обработанный · идёт"
+                                            t.aiState == "partial" -> "Обработанный · частично"
+                                            else -> "Обработанный"
+                                        },
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Оригинал") })
+                        }
+                    }
+                    if (tab == 0) {
+                        item {
+                            Text(
+                                when {
+                                    formatting -> "Черновик обновляется по мере генерации. Оригинал не изменяется; готовые фрагменты сохраняются."
+                                    t.aiState == "partial" -> "Сохранена часть оформленного текста. Продолжить можно кнопкой сверху. Оригинал не изменён."
+                                    else -> "Оригинал GigaAM сохранён без изменений во вкладке «Оригинал». Модель исправляет распознавание и оформляет текст, сохраняя смысл."
+                                },
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        item {
+                            val body = LlmFormatter.cleanOutput(processedText)
+                            if (body.isBlank()) {
+                                Text(
+                                    if (formatting) "Текст появится после первого фрагмента…" else "Обработанный текст пока пуст",
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                SelectionContainer {
+                                    Text(
+                                        markdownText(body),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        lineHeight = 26.sp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        item {
+                            SelectionContainer {
+                                Text(originalText, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp, modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                } else {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatusPill("Оригинал · GigaAM-v4", Muted)
+                        }
+                    }
+                    item {
+                        SelectionContainer {
+                            Text(originalText, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTimecodes && t != null && t.segments.isNotEmpty()) {
+        Dialog(onDismissRequest = { showTimecodes = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = 700.dp)) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Таймкоды · ${t.segments.size}", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { showTimecodes = false }) { Icon(painterResource(R.drawable.ic_close), "Закрыть") }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(Modifier.heightIn(max = 560.dp)) {
                         items(t.segments) { seg ->
                             Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                                 Text(
@@ -480,38 +632,49 @@ fun TranscriptScreen(
                     }
                 }
             }
-            item {
-                SoftCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable { showDetails = !showDetails }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(painterResource(R.drawable.ic_log), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Подробности обработки", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                        Icon(painterResource(if (showDetails) R.drawable.ic_expand else R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (showDetails) {
-                        Spacer(Modifier.height(10.dp))
-                        val rows = metricRows(t)
-                        if (rows.isEmpty()) Text("Метрик пока нет", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        rows.forEach { (label, value) -> DetailPair(label, value) }
-                    }
-                }
-            }
         }
+    }
+
+    if (confirmRestart && t != null) {
+        AlertDialog(
+            onDismissRequest = { confirmRestart = false },
+            title = { Text("Начать оформление заново?") },
+            text = { Text("Сохранённые фрагменты оформленного текста будут удалены и сгенерированы заново. Оригинал расшифровки не изменится.") },
+            confirmButton = {
+                TextButton(onClick = { confirmRestart = false; startFormat(true) }) { Text("Начать заново", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRestart = false }) { Text("Отмена") } },
+        )
     }
 
     if (showExport && t != null) {
         val kinds = ExportKind.entries.filter { it != ExportKind.SRT || t.segments.isNotEmpty() }
+        val hasProcessed = !t.aiText.isNullOrBlank()
         AlertDialog(
             onDismissRequest = { showExport = false },
             title = { Text("Экспорт") },
             text = {
                 Column {
                     kinds.forEach { kind ->
+                        val label = when (kind) {
+                            ExportKind.TEXT_MD -> if (t.aiState != "none" && hasProcessed) "Обработанный · Markdown" else "Текст · Markdown"
+                            ExportKind.TEXT_TXT -> if (t.aiState != "none" && hasProcessed) "Обработанный · TXT" else "Текст · TXT"
+                            else -> kind.label
+                        }
+                        val desc = when (kind) {
+                            ExportKind.TEXT_MD, ExportKind.TEXT_TXT -> when {
+                                t.aiState == "partial" -> "Обработанный текст, сохранено ${t.aiDone} из ${t.aiTotal} фрагментов"
+                                t.aiState == "done" && hasProcessed -> if (kind == ExportKind.TEXT_TXT) "Обработанный текст без Markdown-разметки" else "Обработанный текст с заголовками и списками"
+                                else -> if (kind == ExportKind.TEXT_TXT) "Текст GigaAM с абзацами по паузам" else "Текст GigaAM с абзацами по паузам"
+                            }
+                            ExportKind.ORIGINAL_MD, ExportKind.ORIGINAL_TXT -> "Оригинал GigaAM с абзацами по паузам, без обработки"
+                            else -> ""
+                        }
                         Row(Modifier.fillMaxWidth().clickable { exportKind = kind }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = exportKind == kind, onClick = { exportKind = kind })
                             Column {
-                                Text(kind.label, style = MaterialTheme.typography.bodyMedium)
-                                if (kind == ExportKind.TEXT_MD) Text(if (!t.aiText.isNullOrBlank()) "Оформленный текст с заголовком" else "Текст с абзацами по паузам", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(label, style = MaterialTheme.typography.bodyMedium)
+                                if (desc.isNotBlank()) Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -611,16 +774,20 @@ private fun metricRows(t: Transcript): List<Pair<String, String>> {
     if (m.has("availMemBeforeMb") && m.has("availMemAfterMb")) add("Свободно RAM", "${m.optLong("availMemBeforeMb")} → ${m.optLong("availMemAfterMb")} МБ")
     if (m.has("processor")) add("Процессор", m.optString("processor"))
     num("totalMs")?.let { add("Всего времени", ms(it.toLong())) }
+    if (t.aiState == "partial" && t.aiTotal > 0) add("Оформлено фрагментов", "${t.aiDone} из ${t.aiTotal} (частично)")
     val ai = m.optJSONObject("ai")
     if (ai != null) {
         if (ai.has("model")) add("Модель LLM", ai.optString("model"))
         if (ai.has("backend")) add("Бэкенд LLM", ai.optString("backend"))
         if (ai.has("chunks")) add("Фрагментов LLM", ai.optInt("chunks").toString())
         if (ai.has("charsIn")) add("Символов вход → выход", "${ai.optInt("charsIn")} → ${ai.optInt("charsOut")}")
-        if (ai.has("outputTokensApprox")) add("Токенов на выходе (оценка)", ai.optInt("outputTokensApprox").toString())
+        if (ai.has("outputTokens") && ai.optInt("outputTokens") > 0) add("Токенов на выходе", ai.optInt("outputTokens").toString())
+        else if (ai.has("outputTokensApprox")) add("Токенов на выходе (оценка)", ai.optInt("outputTokensApprox").toString())
         if (ai.has("elapsedMs")) add("Время оформления", ms(ai.optLong("elapsedMs")))
-        if (ai.has("avgTokensPerSec")) add("Средняя скорость LLM", "${"%.2f".format(ai.optDouble("avgTokensPerSec", 0.0))} ток/с (оценка)")
+        if (ai.has("avgTokensPerSec")) add("Скорость декодирования", "${"%.1f".format(ai.optDouble("avgTokensPerSec", 0.0))} ток/с")
         if (ai.has("guardRecall")) add("Сохранено смысловых слов", "${(ai.optDouble("guardRecall", 0.0) * 100).toInt()}%")
+        if (ai.has("guardFallbacks") && ai.optInt("guardFallbacks") > 0) add("Фрагментов оставлено без обработки", ai.optInt("guardFallbacks").toString())
+        if (ai.has("resumedFrom") && ai.optInt("resumedFrom") > 1) add("Продолжено с фрагмента", ai.optInt("resumedFrom").toString())
     }
     return rows
 }

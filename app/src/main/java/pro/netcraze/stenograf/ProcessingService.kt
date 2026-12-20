@@ -120,6 +120,7 @@ class ProcessingService : Service() {
             formatId = intent.getStringExtra("formatId"),
             formatExt = intent.getStringExtra("formatExt"),
             transcriptId = intent.getStringExtra("transcriptId"),
+            restart = intent.getBooleanExtra("restart", false),
         )
         val app = applicationContext
         if (wakeLock == null) {

@@ -22,6 +22,29 @@ object AppPrefs {
 
     fun setLlmThreads(ctx: Context, n: Int) { prefs(ctx).edit().putInt("llm_threads", n).apply() }
 
+    /** Бэкенд Gemma: cpu | gpu | auto (GPU с откатом на CPU). */
+    fun llmBackend(ctx: Context): String =
+        prefs(ctx).getString("llm_backend", "cpu")?.takeIf { it in setOf("cpu", "gpu", "auto") } ?: "cpu"
+
+    fun setLlmBackend(ctx: Context, value: String) {
+        prefs(ctx).edit().putString("llm_backend", value).remove("llm_gpu_failed_sig").apply()
+    }
+
+    /** MTP / speculative decoding для Gemma 4 E2B. */
+    fun llmMtp(ctx: Context): Boolean = prefs(ctx).getBoolean("llm_mtp", true)
+
+    fun setLlmMtp(ctx: Context, enabled: Boolean) { prefs(ctx).edit().putBoolean("llm_mtp", enabled).apply() }
+
+    /** Только для debug-сборки: остановиться после N фрагментов (0 — без лимита). */
+    fun llmChunkLimit(ctx: Context): Int = prefs(ctx).getInt("llm_chunk_limit", 0)
+    fun setLlmChunkLimit(ctx: Context, n: Int) { prefs(ctx).edit().putInt("llm_chunk_limit", n.coerceAtLeast(0)).apply() }
+
+    fun lastLlmTokensPerSec(ctx: Context): Double = prefs(ctx).getFloat("llm_last_tps", 0f).toDouble()
+
+    fun recordLlmSpeed(ctx: Context, tokensPerSec: Double) {
+        if (tokensPerSec.isFinite() && tokensPerSec > 0) prefs(ctx).edit().putFloat("llm_last_tps", tokensPerSec.toFloat()).apply()
+    }
+
     fun dismissedJob(ctx: Context) = prefs(ctx).getString("dismissed_job", null)
     fun setDismissedJob(ctx: Context, id: String?) {
         prefs(ctx).edit().apply { if (id == null) remove("dismissed_job") else putString("dismissed_job", id) }.apply()

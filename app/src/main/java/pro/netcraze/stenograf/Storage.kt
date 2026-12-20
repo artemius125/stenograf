@@ -65,8 +65,16 @@ object Storage {
             val models = modelsDir(ctx)
             models.listFiles()?.filter { it.name.startsWith(".stage-") || it.name.startsWith(".invalid-") }?.forEach { it.deleteRecursively() }
             vadDir(ctx).listFiles()?.filter { it.name.startsWith(".vad-") && it.name.endsWith(".tmp") }?.forEach { it.delete() }
-            File(llmDir(ctx), ".import.part").let { if (it.exists()) it.delete() }
-            if (!LlmModel.isInstalled(ctx)) deleteRecursively(File(ctx.cacheDir, "llm"))
+            // Частичная загрузка старой версии: переносим в новый файл, чтобы не терять скачанное.
+            val legacy = File(llmDir(ctx), ".download.part")
+            val migrated = LlmModel.partialFile(ctx, LlmModel.GEMMA)
+            if (legacy.isFile) {
+                if (!migrated.exists() && legacy.length() in 1..LlmModel.GEMMA.expectedBytes) {
+                    if (!legacy.renameTo(migrated)) legacy.delete()
+                } else legacy.delete()
+            }
+            llmDir(ctx).listFiles()?.filter { it.name == ".import.part" || it.name.endsWith(".import.part") }?.forEach { it.delete() }
+            if (LlmModel.ALL.none { LlmModel.isInstalled(ctx, it) }) deleteRecursively(File(ctx.cacheDir, "llm"))
         }
     }
 

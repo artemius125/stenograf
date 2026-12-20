@@ -36,6 +36,8 @@ data class JobState(
     val status: String = "running", // running | done | error | cancelled
     val message: String? = null,
     val transcriptId: String? = null,
+    val liveText: String = "",
+    val exactSpeed: Boolean = false,
 )
 
 data class JobRequest(
@@ -50,6 +52,7 @@ data class JobRequest(
     val formatId: String? = null,
     val formatExt: String? = null,
     val transcriptId: String? = null,
+    val restart: Boolean = false,
 )
 
 object Processor {
@@ -57,14 +60,14 @@ object Processor {
     val dataVersion = MutableStateFlow(0L)
     private val cancelRequests = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
     @Volatile private var currentJobId: String? = null
-    @Volatile private var lastSubmittedJobId: String? = null
+    @Volatile private var lastQueuedJobId: String? = null
     @Volatile var busy: Boolean = false
         private set
     @Volatile var queuedJobs: Int = 0
 
-    /** Отмена конкретной задачи (по умолчанию — активной/последней отправленной). */
+    /** Отмена конкретной задачи (по умолчанию — активной или только что поставленной в очередь). */
     fun requestCancel(jobId: String? = null) {
-        val target = jobId ?: currentJobId ?: lastSubmittedJobId ?: return
+        val target = jobId ?: currentJobId ?: (if (busy) lastQueuedJobId else null) ?: return
         cancelRequests.computeIfAbsent(target) { AtomicBoolean(false) }.set(true)
     }
 
@@ -78,13 +81,14 @@ object Processor {
     fun onQueueDrained() {
         busy = false
         queuedJobs = 0
+        lastQueuedJobId = null
         bump()
     }
 
     private fun enqueue(req: JobRequest) {
         busy = true
         queuedJobs++
-        lastSubmittedJobId = req.jobId
+        lastQueuedJobId = req.jobId
         if (state.value?.status != "running") {
             state.value = JobState(
                 jobId = req.jobId, title = req.title, kind = req.kind,
@@ -117,6 +121,7 @@ object Processor {
             putExtra("action", req.action); putExtra("title", req.title); putExtra("sourceName", req.sourceName)
             putExtra("uri", req.uri); putExtra("url", req.url); putExtra("formatId", req.formatId)
             putExtra("formatExt", req.formatExt); putExtra("transcriptId", req.transcriptId)
+            putExtra("restart", req.restart)
         }
         ContextCompat.startForegroundService(ctx, intent)
     }
@@ -149,14 +154,15 @@ object Processor {
         bump()
     }
 
-    fun submitFormat(ctx: Context, transcriptId: String) {
-        val t = TranscriptStore.get(ctx, transcriptId) ?: return
+    fun submitFormat(ctx: Context, transcriptId: String, restart: Boolean = false) {
+        val t = TranscriptStore.summary(ctx, transcriptId) ?: return
+        if (restart) AppLog.event(ctx, "I", "llm_restart_requested")
         val req = JobRequest(
             jobId = "fmt-" + UUID.randomUUID().toString(), kind = "format", source = "FORMAT", action = "FORMAT",
-            title = t.title, sourceName = t.sourceName, transcriptId = transcriptId,
+            title = t.title, sourceName = t.sourceName, transcriptId = transcriptId, restart = restart,
         )
         enqueue(req)
-        AppLog.event(ctx, "I", "job_submit", "kind=FORMAT id=$transcriptId")
+        AppLog.event(ctx, "I", "job_submit", "kind=FORMAT id=$transcriptId restart=$restart")
         launch(ctx, req)
         bump()
     }
@@ -193,16 +199,20 @@ object Processor {
         fun cancelled() = cancelFlag.get()
         fun emit(stage: String, progress: Float? = null, detail: String = "", status: String = "running", message: String? = null,
                  elapsedMs: Long = android.os.SystemClock.elapsedRealtime() - startedAt, tps: Double = 0.0, chars: Int = 0,
-                 chunkIndex: Int = 0, chunks: Int = 0) {
+                 chunkIndex: Int = 0, chunks: Int = 0, liveText: String = "", exactSpeed: Boolean = false) {
             update(state, onState, JobState(
                 jobId = jobId, title = req.title, kind = req.kind, stage = stage, progress = progress, detail = detail,
                 elapsedMs = elapsedMs, tokensPerSec = tps, generatedChars = chars, chunkIndex = chunkIndex, chunks = chunks,
-                status = status, message = message, transcriptId = transcriptId
+                status = status, message = message, transcriptId = transcriptId, liveText = liveText, exactSpeed = exactSpeed
             ))
+        }
+        fun formatPartialNote(): String {
+            val s = TranscriptStore.summary(ctx, transcriptId) ?: return ""
+            return if (s.aiState == "partial" && s.aiDone > 0) " Сохранено фрагментов: ${s.aiDone} из ${s.aiTotal}." else ""
         }
         try {
             if (req.kind == "format") {
-                runFormat(ctx, req, transcriptId, workDir, ::cancelled, ::emit, startedAt)
+                runFormat(ctx, req, transcriptId, workDir, ::cancelled, ::emit, startedAt, jobId)
                 resultSaved = true
             } else {
                 runAsr(ctx, req, transcriptId, workDir, ::cancelled, ::emit, startedAt, availBefore)
@@ -210,10 +220,20 @@ object Processor {
             }
         } catch (e: CancellationException) {
             val id = transcriptId
-            if (req.kind == "asr") TranscriptStore.updateStatus(ctx, id, "error", "Отменено пользователем")
-            else TranscriptStore.updateStatus(ctx, id, "done")
-            AppLog.event(ctx, "I", "job_cancelled", "kind=${req.kind} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
-            emit(if (req.kind == "asr") "Отменено" else "Оформление отменено", null, "", "cancelled", "Отменено пользователем")
+            if (req.kind == "asr") {
+                TranscriptStore.updateStatus(ctx, id, "error", "Отменено пользователем")
+                AppLog.event(ctx, "I", "job_cancelled", "kind=asr elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                emit("Отменено", null, "", "cancelled", "Отменено пользователем")
+            } else {
+                TranscriptStore.updateStatus(ctx, id, "done")
+                val s = TranscriptStore.summary(ctx, id)
+                val done = if (s?.aiState == "partial") s.aiDone else 0
+                val total = if (s?.aiState == "partial") s.aiTotal else 0
+                val note = if (done > 0) "Оформление остановлено пользователем." else "Отменено пользователем"
+                AppLog.event(ctx, "I", "job_cancelled", "kind=format elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} doneChunks=$done totalChunks=$total")
+                if (done > 0) AppLog.event(ctx, "I", "llm_partial", "done=$done total=$total reason=cancelled")
+                emit("Оформление отменено", null, "", "cancelled", note)
+            }
         } catch (e: Throwable) {
             val message = when (e) {
                 is LlmGuardException -> e.message ?: "Модель слишком сильно изменила текст"
@@ -223,12 +243,25 @@ object Processor {
             if (req.kind == "asr") {
                 TranscriptStore.updateStatus(ctx, transcriptId, "error", message)
                 TranscriptStore.putMetric(ctx, transcriptId, "failedStage", state.value?.stage ?: "")
+                AppLog.event(ctx, "E", "job_failed", "kind=asr stage=${state.value?.stage?.take(40)} error=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                emit("Ошибка", null, "", "error", message)
             } else {
                 TranscriptStore.updateStatus(ctx, transcriptId, "done")
+                val s = TranscriptStore.summary(ctx, transcriptId)
+                val done = if (s?.aiState == "partial") s.aiDone else 0
+                val total = if (s?.aiState == "partial") s.aiTotal else 0
+                if (done > 0) AppLog.event(ctx, "I", "llm_partial", "done=$done total=$total reason=error")
+                AppLog.event(ctx, "E", "job_failed", "kind=format stage=${state.value?.stage?.take(40)} error=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} doneChunks=$done totalChunks=$total")
+                emit("Ошибка", null, "", "error", message, liveText = state.value?.liveText.orEmpty())
             }
-            AppLog.event(ctx, "E", "job_failed", "kind=${req.kind} stage=${state.value?.stage?.take(40)} error=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
-            emit("Ошибка", null, "", "error", message)
         } finally {
+            if (req.kind == "format") {
+                runCatching { LlmModel.clearWeightCaches(ctx) }
+                // Если расшифровку удалили во время оформления, не оставляем осиротевшие чанки/partial.
+                if (runCatching { TranscriptStore.summary(ctx, transcriptId) }.getOrNull() == null) {
+                    runCatching { Storage.deleteRecursively(Storage.transcriptDir(ctx, transcriptId)) }
+                }
+            }
             runCatching { Storage.deleteRecursively(workDir) }
             // Убираем возможные пустые папки заданий, но не трогаем чужие активные каталоги.
             runCatching {
@@ -340,6 +373,7 @@ object Processor {
             val threads = CpuTuning.selected(ctx) ?: minOf(4, CpuTuning.cores())
             val mode = AppPrefs.segmentation(ctx)
             if (cancelled()) throw CancellationException("Отменено")
+            AppLog.event(ctx, "I", "asr_start", "mode=${mode.name} threads=$threads durationMs=$durationMs")
             emit("Загрузка модели", null, "GigaAM-v4 · $threads потоков", "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
             val recognizer = Recognizer(ModelInstaller.target(ctx).absolutePath, ModelInstaller.vocabulary(ctx), threads, noOpt = true)
             var vad: GigaamVad? = null
@@ -350,10 +384,16 @@ object Processor {
                 val activeTr = BatchTranscriber(recognizer, vad, threads)
                 transcriber = activeTr
                 activeTr.use { active ->
+                    var lastProgressLogMs = -1L
                     val outcome: AsrOutcome = active.transcribe(pcm, mode, cancelled) { processed, total, stage ->
                         val ratio = if (total > 0) (processed.toFloat() / total).coerceIn(0f, 1f) else 0f
                         val speed = if (processed > 0) processed.toDouble() / (android.os.SystemClock.elapsedRealtime() - startedAt - extractMs - installMs - tuneMs).coerceAtLeast(1) else 0.0
                         val detail = "${Storage.formatDuration(processed)} / ${Storage.formatDuration(total)}" + if (speed > 0) " · ${"%.1f".format(speed)}×" else ""
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (lastProgressLogMs < 0 || now - lastProgressLogMs >= 30_000) {
+                            lastProgressLogMs = now
+                            AppLog.event(ctx, "I", "asr_progress", "processedMs=$processed totalMs=$total pct=${(ratio * 100).toInt()} speedX=${"%.1f".format(speed)} stage=${stage.take(24)}")
+                        }
                         emit(stage, ratio, detail, "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
                     }
                     emit("Сохранение результата", 1f, "", "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
@@ -380,7 +420,7 @@ object Processor {
                         ctx, transcriptId, outcome, formatted, req.title,
                         if (req.source == "LINK") req.url else null, metrics
                     )
-                    AppLog.event(ctx, "I", "asr_done", "mode=${outcome.mode.name} durationMs=${outcome.durationMs} asrMs=${outcome.asrMs} speedX=${"%.1f".format(metrics.optDouble("speedX", 0.0))} segments=${outcome.windowCount} words=${outcome.words.size} saved=${savedTo != null}")
+                    AppLog.event(ctx, "I", "asr_done", "mode=${outcome.mode.name} durationMs=${outcome.durationMs} asrMs=${outcome.asrMs} speedX=${"%.1f".format(metrics.optDouble("speedX", 0.0))} segments=${outcome.windowCount} words=${outcome.words.size} savedToDownloads=${savedTo != null}")
                     emit("Готово", 1f, "Расшифровка сохранена", "done", null, totalMs, 0.0, 0, 0, 0)
                 }
             } finally {
@@ -404,27 +444,43 @@ object Processor {
     private fun runFormat(
         ctx: Context, req: JobRequest, transcriptId: String, workDir: File,
         cancelled: () -> Boolean,
-        emit: (String, Float?, String, String, String?, Long, Double, Int, Int, Int) -> Unit,
+        emit: (String, Float?, String, String, String?, Long, Double, Int, Int, Int, String, Boolean) -> Unit,
         startedAt: Long,
+        jobId: String,
     ) {
         val t = TranscriptStore.get(ctx, transcriptId) ?: throw MediaException("Расшифровка не найдена")
         val sourceText = t.formattedText.ifBlank { t.originalText }
         if (sourceText.isBlank()) throw MediaException("В расшифровке нет текста")
+        if (req.restart) TranscriptStore.clearAiPartial(ctx, transcriptId)
         TranscriptStore.updateStatus(ctx, transcriptId, "formatting")
+        val modelDef = LlmModel.active(ctx)
+        AppLog.event(ctx, "I", "llm_start", "model=${modelDef.key} chars=${sourceText.length} chunks=${LlmFormatter.chunkText(sourceText, modelDef.chunkMaxChars).size} promptVersion=${LlmFormatter.PROMPT_VERSION} backend=${AppPrefs.llmBackend(ctx)} mtp=${AppPrefs.llmMtp(ctx) && modelDef.key == LlmModel.GEMMA.key} threads=${AppPrefs.llmThreads(ctx)}")
         bump()
         try {
-            val result = LlmFormatter.format(ctx, sourceText, t.title, { p ->
-                val progress = if (p.chunks > 0) p.chunkIndex.toFloat() / p.chunks else null
-                val detail = buildString {
-                    append(p.detail)
-                    if (p.tokensPerSec > 0) append(" · ${"%.1f".format(p.tokensPerSec)} ток/с (оценка)")
-                }.trim()
-                emit(p.stage, progress, detail, "running", null, p.elapsedMs, p.tokensPerSec, p.generatedChars, p.chunkIndex, p.chunks)
-            }, cancelled)
-            TranscriptStore.saveAi(ctx, transcriptId, result.text, LlmModel.MODEL_ID)
+            val result = LlmFormatter.format(
+                ctx = ctx,
+                transcriptId = transcriptId,
+                originalText = sourceText,
+                title = t.title,
+                onProgress = { p ->
+                    val progress = if (p.chunks > 0) p.chunkIndex.toFloat() / p.chunks else null
+                    val detail = buildString {
+                        append(p.detail)
+                        if (p.tokensPerSec > 0) append(" · ${"%.1f".format(p.tokensPerSec)} ток/с" + if (p.exactSpeed) "" else " (оценка)")
+                    }.trim()
+                    emit(p.stage, progress, detail, "running", null, p.elapsedMs, p.tokensPerSec, p.generatedChars, p.chunkIndex, p.chunks, p.liveText, p.exactSpeed)
+                },
+                onChunkSaved = { done, total, combined ->
+                    TranscriptStore.saveAiProgress(ctx, transcriptId, done, total, combined)
+                    bump()
+                },
+                cancelled = cancelled,
+            )
+            val totalChunks = result.metrics.optInt("chunks", 1)
+            TranscriptStore.saveAi(ctx, transcriptId, result.text, LlmModel.active(ctx).modelId, done = totalChunks, total = totalChunks)
             TranscriptStore.putMetric(ctx, transcriptId, "ai", result.metrics)
             TranscriptStore.updateStatus(ctx, transcriptId, "done")
-            emit("Готово", 1f, "Текст оформлен · оригинал сохранён", "done", null, android.os.SystemClock.elapsedRealtime() - startedAt, result.metrics.optDouble("avgTokensPerSec", 0.0), result.text.length, 1, 1)
+            emit("Готово", 1f, "Текст оформлен · оригинал сохранён", "done", null, android.os.SystemClock.elapsedRealtime() - startedAt, result.metrics.optDouble("avgTokensPerSec", 0.0), result.text.length, totalChunks, totalChunks, result.text, true)
         } catch (e: Throwable) {
             TranscriptStore.updateStatus(ctx, transcriptId, "done")
             throw e

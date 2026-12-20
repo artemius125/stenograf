@@ -136,14 +136,14 @@ fun StenografApp(activity: MainActivity) {
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             if (!Processor.busy) {
-                runCatching { TranscriptStore.reconcile(ctx) }
+                val fixed = runCatching { TranscriptStore.reconcile(ctx) }.getOrDefault(0)
                 runCatching { Storage.cleanupOrphans(ctx) }
                 runCatching { Storage.deleteRecursively(Storage.workDir(ctx)) }
                 runCatching {
                     val now = System.currentTimeMillis()
                     Storage.shareDir(ctx).listFiles()?.filter { now - it.lastModified() > 6 * 3600_000L }?.forEach { it.delete() }
                 }
-                AppLog.event(ctx, "I", "app_start", "version=${BuildConfig.VERSION_NAME}")
+                AppLog.event(ctx, "I", "app_start", "version=${BuildConfig.VERSION_NAME}" + if (fixed > 0) " reconcileFixed=$fixed" else "")
             }
         }
         reconciled = true
@@ -183,9 +183,11 @@ fun StenografApp(activity: MainActivity) {
         if (!reconciled) return@LaunchedEffect
         val id = activity.debugFormatId
         if (id != null) {
+            val restart = activity.debugFormatRestart
             activity.debugFormatId = null
+            activity.debugFormatRestart = false
             selectedId = id; screen = "transcript"
-            Processor.submitFormat(ctx, id)
+            Processor.submitFormat(ctx, id, restart = restart)
         }
     }
     LaunchedEffect(activity.debugLink, reconciled) {
@@ -335,7 +337,7 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "Звук не покидает телефон: GigaAM‑v4 распознаёт речь, Gemma 4 E2B по кнопке оформляет текст. Интернет нужен только для скачивания по ссылке.",
+                        "Офлайн: GigaAM‑v4 распознаёт речь, Gemma 4 E2B по кнопке оформляет текст. Интернет нужен только для ссылки.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     )
                 }
@@ -373,15 +375,20 @@ fun HomeScreen(
 @Composable
 fun JobCard(job: JobState, onCancel: () -> Unit, onDismiss: () -> Unit, onOpen: (String) -> Unit) {
     val active = job.status == "running"
-    SoftCard(Modifier.clip(RoundedCornerShape(16.dp))) {
+    val openable = job.transcriptId != null
+    SoftCard(
+        Modifier.clip(RoundedCornerShape(16.dp)).let { base ->
+            if (openable) base.clickable { onOpen(job.transcriptId!!) } else base
+        }
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(job.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     when (job.status) {
-                        "running" -> job.stage
+                        "running" -> if (job.kind == "format") "Оформление · ${job.stage}" else job.stage
                         "done" -> if (job.kind == "format") "Текст оформлен" else "Расшифровка готова"
-                        "cancelled" -> "Отменено"
+                        "cancelled" -> if (job.kind == "format") "Оформление остановлено" else "Отменено"
                         else -> "Ошибка"
                     },
                     style = MaterialTheme.typography.bodyMedium,
@@ -402,14 +409,29 @@ fun JobCard(job: JobState, onCancel: () -> Unit, onDismiss: () -> Unit, onOpen: 
             Spacer(Modifier.height(8.dp))
             val meta = buildString {
                 if (job.detail.isNotBlank()) append(job.detail)
-                if (job.elapsedMs > 0) { if (isNotEmpty()) append(" · "); append("${"%.1f".format(job.elapsedMs / 1000.0)} с") }
-                if (job.chunks > 0) { if (isNotEmpty()) append(" · "); append("фрагмент ${job.chunkIndex}/${job.chunks}") }
+                if (job.elapsedMs > 0) { if (isNotEmpty()) append(" · "); append("${"%.0f".format(job.elapsedMs / 1000.0)} с") }
+                if (job.chunks > 0) { if (isNotEmpty()) append(" · "); append("фрагмент ${job.chunkIndex.coerceAtLeast(1)}/${job.chunks}") }
                 if (job.generatedChars > 0) { if (isNotEmpty()) append(" · "); append("${job.generatedChars} симв.") }
-                if (job.tokensPerSec > 0) { if (isNotEmpty()) append(" · "); append("${"%.1f".format(job.tokensPerSec)} ток/с (оценка)") }
+                if (job.tokensPerSec > 0) { if (isNotEmpty()) append(" · "); append("${"%.1f".format(job.tokensPerSec)} ток/с" + if (job.exactSpeed) "" else " (оценка)") }
             }
             if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (job.liveText.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    job.liveText.takeLast(600).replace(Regex("(?m)^#{1,6}\\s*"), "").replace(Regex("[*_`>#]+"), ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Отменить") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (openable) {
+                    OutlinedButton(onClick = { onOpen(job.transcriptId!!) }, modifier = Modifier.weight(1f)) { Text("Открыть текст") }
+                }
+                OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text("Отменить") }
+            }
         }
         if (job.status == "error") {
             Spacer(Modifier.height(6.dp))
@@ -426,12 +448,22 @@ fun JobCard(job: JobState, onCancel: () -> Unit, onDismiss: () -> Unit, onOpen: 
 
 @Composable
 fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onClick: () -> Unit) {
-    val snippet by produceState("", item.id, dataVersion, item.hasAi) {
+    val snippet by produceState("", item.id, dataVersion, item.aiState) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val dir = Storage.transcriptDir(ctx, item.id)
-                val f = if (item.hasAi) File(dir, "structured.md") else File(dir, "formatted.md")
-                val text = if (f.isFile) f.readText(Charsets.UTF_8) else File(dir, "original.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else "" }
+                val name = when (item.aiState) {
+                    "done" -> "structured.md"
+                    "partial" -> "structured.partial.md"
+                    else -> "formatted.md"
+                }
+                val f = File(dir, name)
+                val fallback = if (item.aiState != "none") File(dir, "formatted.md") else File(dir, "original.md")
+                val text = when {
+                    f.isFile && f.length() > 0 -> f.readText(Charsets.UTF_8)
+                    fallback.isFile -> fallback.readText(Charsets.UTF_8)
+                    else -> ""
+                }
                 text.replace(Regex("(?m)^#{1,6}\\s*"), "")
                     .replace(Regex("[*_`>#]+"), "")
                     .replace(Regex("\\s+"), " ").trim().take(130)
@@ -456,12 +488,17 @@ fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onC
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             StatusPill(if (item.sourceType == "LINK") "Ссылка" else "Файл", Muted)
-            if (item.status == "done") {
-                if (item.hasAi) StatusPill("Оформлено", Terracotta)
+            if (item.status == "formatting") {
+                StatusPill("Оформление…", Terracotta)
+            } else if (item.status == "done") {
+                when (item.aiState) {
+                    "done" -> StatusPill("Оформлено", Terracotta)
+                    "partial" -> StatusPill("Оформлено частично" + if (item.aiTotal > 0) " · ${item.aiDone}/${item.aiTotal}" else "", Terracotta)
+                }
             } else {
                 val (txt, col) = when (item.status) {
                     "queued" -> "В очереди" to Muted
-                    "processing", "formatting" -> "Обработка…" to Terracotta
+                    "processing" -> "Распознавание…" to Terracotta
                     "error" -> "Ошибка" to ErrorRed
                     else -> item.status to Muted
                 }
@@ -521,9 +558,9 @@ fun HistoryScreen(
 }
 
 data class StorageStats(
-    val transcripts: Long, val temp: Long, val logs: Long, val asr: Long, val vad: Long, val llm: Long, val runtime: Long,
+    val transcripts: Long, val temp: Long, val logs: Long, val asr: Long, val vad: Long, val llm: Long, val runtime: Long, val llmCache: Long = 0,
 ) {
-    val total: Long get() = transcripts + temp + logs + asr + vad + llm + runtime
+    val total: Long get() = transcripts + temp + logs + asr + vad + llm + runtime + llmCache
 }
 
 object StorageInspector {
@@ -536,10 +573,11 @@ object StorageInspector {
         val dbBytes = Storage.dirSize(db) + Storage.dirSize(File(db.parentFile, "transcripts.db-wal")) + Storage.dirSize(File(db.parentFile, "transcripts.db-shm")) + Storage.dirSize(File(db.parentFile, "transcripts.db-journal"))
         return StorageStats(
             transcripts = Storage.dirSize(Storage.transcriptsDir(ctx)) + dbBytes,
-            temp = Storage.dirSize(Storage.workDir(ctx)) + Storage.dirSize(Storage.shareDir(ctx)) + Storage.dirSize(File(ctx.cacheDir, "llm")),
+            temp = Storage.dirSize(Storage.workDir(ctx)) + Storage.dirSize(Storage.shareDir(ctx)),
             logs = AppLog.size(ctx),
             asr = asr, vad = vad, llm = llm,
             runtime = Storage.dirSize(File(ctx.filesDir, "chaquopy")) + Storage.dirSize(File(ctx.cacheDir, "chaquopy")),
+            llmCache = Storage.dirSize(LlmModel.cacheDir(ctx)),
         )
     }
 }
@@ -552,7 +590,9 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
     var segmentation by remember { mutableStateOf(AppPrefs.segmentation(ctx)) }
     val llmState by LlmInstaller.state.collectAsState()
     val llmInstalled = remember(dataVersion, llmState.finishedSerial, llmState.running) { LlmModel.isInstalled(ctx) }
-    var storage by remember { mutableStateOf(StorageStats(0, 0, 0, 0, 0, 0, 0)) }
+    var llmBackend by remember { mutableStateOf(AppPrefs.llmBackend(ctx)) }
+    var llmMtp by remember { mutableStateOf(AppPrefs.llmMtp(ctx)) }
+    var storage by remember { mutableStateOf(StorageStats(0, 0, 0, 0, 0, 0, 0, 0)) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     val importLlm = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -607,15 +647,50 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
             item { SectionTitle("Оформление текста") }
             item {
                 SoftCard {
-                    SettingRow("Модель", "Gemma 4 E2B IT · LiteRT‑LM")
+                    SettingRow("Модель", "Gemma 4 E2B IT · LiteRT‑LM 0.21")
                     Spacer(Modifier.height(4.dp))
+                    val lastTps = AppPrefs.lastLlmTokensPerSec(ctx)
                     Text(
-                        if (llmInstalled) "Установлена · 2.48 ГБ · CPU, ${AppPrefs.llmThreads(ctx)} потока. Запускается только кнопкой «Оформить», в фоне. На этом телефоне ориентир ~2–4 ток/с: короткая заметка ≈ 1–2 мин, длинная запись — заметно дольше."
+                        if (llmInstalled) "Установлена · 2.48 ГБ. Запускается только кнопкой «Оформить», в фоне, по фрагментам с сохранением." +
+                            if (lastTps > 0) " Последняя скорость: ${"%.1f".format(lastTps)} ток/с." else ""
                         else if (storage.llm > 0) "Загрузка не завершена: ${Storage.formatBytes(storage.llm)}. Можно продолжить с того же места или удалить частичный файл."
-                        else "Не установлена. Нужна только для кнопки «Оформить»: абзацы, заголовки, списки, чистка оговорок. Оригинал не изменяется. На CPU телефона оформление идёт со скоростью несколько токенов в секунду.",
+                        else "Не установлена. Нужна только для кнопки «Оформить»: абзацы, заголовки, списки, чистка оговорок. Оригинал не изменяется.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
+                    Text("Устройство", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto" to "Авто", "cpu" to "CPU", "gpu" to "GPU (OpenCL)").forEach { (key, label) ->
+                            FilterChip(
+                                selected = llmBackend == key,
+                                onClick = { llmBackend = key; AppPrefs.setLlmBackend(ctx, key) },
+                                enabled = !Processor.busy && !llmState.running,
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Text(
+                        when (llmBackend) {
+                            "gpu" -> "GPU с автоматическим откатом на CPU, если OpenCL недоступен."
+                            "cpu" -> "Только процессор, ${AppPrefs.llmThreads(ctx)} потока."
+                            else -> "Авто: сначала GPU (OpenCL), при ошибке — CPU. На слабых GPU это может быть медленнее CPU."
+                        },
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("MTP (speculative decoding)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("Ускоряет генерацию Gemma 4 без потери качества (до 1.5× на CPU).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = llmMtp,
+                            onCheckedChange = { llmMtp = it; AppPrefs.setLlmMtp(ctx, it) },
+                            enabled = !Processor.busy && !llmState.running,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     if (llmState.running) {
                         Text(llmState.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.height(6.dp))
@@ -673,6 +748,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                 SoftCard {
                     StorageRow("Расшифровки и индекс", storage.transcripts)
                     StorageRow("Временные файлы", storage.temp)
+                    StorageRow("Кэш Gemma", storage.llmCache)
                     StorageRow("Логи", storage.logs)
                     StorageRow("GigaAM‑v4", storage.asr)
                     StorageRow("GigaAM VAD", storage.vad)
@@ -791,7 +867,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                             Storage.deleteRecursively(Storage.workDir(ctx))
                             Storage.shareDir(ctx).listFiles()?.forEach { it.delete() }
                             Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
-                            if (alsoLlm) LlmModel.delete(ctx)
+                            if (alsoLlm) LlmModel.deleteAll(ctx)
                             ctx.getSharedPreferences("stenograf", Context.MODE_PRIVATE).edit().clear().apply()
                             ctx.getSharedPreferences("stenograf_engine", Context.MODE_PRIVATE).edit().clear().apply()
                             Storage.deleteRecursively(Storage.workDir(ctx))

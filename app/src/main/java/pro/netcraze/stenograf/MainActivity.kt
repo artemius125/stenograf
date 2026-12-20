@@ -19,6 +19,7 @@ class MainActivity : ComponentActivity() {
     var sharedUrl by mutableStateOf<String?>(null)
     var sharedUri by mutableStateOf<Uri?>(null)
     var debugFormatId by mutableStateOf<String?>(null)
+    var debugFormatRestart by mutableStateOf(false)
     data class DebugLink(val url: String, val title: String, val action: String, val formatId: String, val ext: String)
     var debugLink by mutableStateOf<DebugLink?>(null)
     private var askedNotifications = false
@@ -44,7 +45,14 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
         if (BuildConfig.DEBUG) {
-            intent.getStringExtra("debug_format_id")?.let { debugFormatId = it }
+            intent.getStringExtra("debug_format_id")?.let { id ->
+                intent.getStringExtra("debug_llm_backend")?.let { AppPrefs.setLlmBackend(this, it) }
+                if (intent.hasExtra("debug_llm_mtp")) AppPrefs.setLlmMtp(this, intent.getBooleanExtra("debug_llm_mtp", true))
+                if (intent.hasExtra("debug_llm_threads")) AppPrefs.setLlmThreads(this, intent.getIntExtra("debug_llm_threads", 4))
+                AppPrefs.setLlmChunkLimit(this, intent.getIntExtra("debug_llm_chunk_limit", 0))
+                debugFormatRestart = intent.getBooleanExtra("debug_format_restart", false)
+                debugFormatId = id
+            }
             intent.getStringExtra("debug_url")?.let { sharedUrl = it }
             intent.getStringExtra("debug_file")?.let { sharedUri = Uri.parse(it) }
             intent.getStringExtra("debug_link_url")?.let { u ->

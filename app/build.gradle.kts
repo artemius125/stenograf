@@ -44,8 +44,8 @@ android {
         applicationId = "pro.netcraze.stenograf"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         ndk { abiFilters += providers.gradleProperty("stenografAbis").getOrElse("arm64-v8a").split(",").map { it.trim() }.filter { it.isNotEmpty() } }
     }
     androidResources { noCompress += listOf("pack") }
@@ -73,6 +73,13 @@ android {
             isDebuggable = false
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
+        }
+        getByName("debug") {
+            // Локальная отладочная сборка подписывается тем же ключом, что и release:
+            // так её можно ставить поверх release без потери расшифровок и читать приватные файлы через run-as.
+            if (rootProject.file("private/stenograf-debug.keystore").isFile || System.getenv("STENOGRAF_KEYSTORE") != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     buildFeatures { buildConfig = true; compose = true }
