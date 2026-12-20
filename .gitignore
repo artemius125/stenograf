@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+*.iml
+local.properties
+private/
+app/build/
+build/
+tools/work/
+*.log
+*.hprof
+app/src/main/assets/gigaam_int8.onnx
+app/src/main/assets/gigaam_int8.weights.pack

@@ -1,0 +1,71 @@
+package pro.netcraze.stenograf
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import pro.netcraze.stenograf.engine.BatchTranscriber
+import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+enum class ExportKind(val label: String, val ext: String, val mime: String) {
+    TEXT_MD("Текст · Markdown", "md", "text/markdown"),
+    ORIGINAL_MD("Оригинал · Markdown", "md", "text/markdown"),
+    TEXT_TXT("Текст · TXT", "txt", "text/plain"),
+    ORIGINAL_TXT("Оригинал · TXT", "txt", "text/plain"),
+    SRT("Таймкоды · SRT", "srt", "application/x-subrip"),
+}
+
+data class ExportContent(val fileName: String, val mime: String, val text: String)
+
+object Exporter {
+    private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.systemDefault())
+
+    fun displayBody(t: Transcript): String = t.aiText?.takeIf { it.isNotBlank() } ?: t.formattedText.ifBlank { t.originalText }
+
+    fun build(t: Transcript, kind: ExportKind): ExportContent {
+        val base = "${dateFmt.format(Instant.ofEpochMilli(t.createdAt))}_${sanitize(t.title)}"
+        val body = when (kind) {
+            ExportKind.TEXT_MD -> "# ${t.title}\n\n${displayBody(t)}\n"
+            ExportKind.ORIGINAL_MD -> t.originalText.trim() + "\n"
+            ExportKind.TEXT_TXT -> displayBody(t).trim() + "\n"
+            ExportKind.ORIGINAL_TXT -> t.originalText.trim() + "\n"
+            ExportKind.SRT -> BatchTranscriber.toSrt(t.segments)
+        }
+        val suffix = when (kind) {
+            ExportKind.ORIGINAL_MD, ExportKind.ORIGINAL_TXT -> "_оригинал"
+            ExportKind.SRT -> "_таймкоды"
+            else -> ""
+        }
+        return ExportContent("$base$suffix.${kind.ext}", kind.mime, body)
+    }
+
+    private fun sanitize(name: String): String =
+        name.replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]"), " ").replace(Regex("\\s+"), " ").trim().trim('.').take(60).ifBlank { "расшифровка" }
+
+    /** Кладёт файл в cache/share и возвращает FileProvider-URI для системного «Поделиться». */
+    fun shareIntent(ctx: Context, content: ExportContent): Intent {
+        val dir = Storage.shareDir(ctx).apply { mkdirs() }
+        // Не даём временным файлам копиться: держим только последние.
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
+        val file = File(dir, content.fileName)
+        file.writeText(content.text, Charsets.UTF_8)
+        val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = content.mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, content.fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    fun writeToUri(ctx: Context, uri: Uri, content: ExportContent): Boolean = runCatching {
+        ctx.contentResolver.openOutputStream(uri, "wt")?.use { it.write(content.text.toByteArray(Charsets.UTF_8)) } ?: return false
+        true
+    }.getOrDefault(false)
+
+    fun locale() = Locale.forLanguageTag("ru")
+}

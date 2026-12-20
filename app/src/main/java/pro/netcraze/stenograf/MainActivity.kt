@@ -1,0 +1,80 @@
+package pro.netcraze.stenograf
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.util.regex.Pattern
+
+class MainActivity : ComponentActivity() {
+    var sharedUrl by mutableStateOf<String?>(null)
+    var sharedUri by mutableStateOf<Uri?>(null)
+    private var askedNotifications = false
+
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private fun askNotificationsOnce() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val prefs = getSharedPreferences("stenograf", MODE_PRIVATE)
+        if (prefs.getBoolean("notifications_asked", false)) return
+        prefs.edit().putBoolean("notifications_asked", true).apply()
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun extractUrl(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        val m = Pattern.compile("https?://\\S+").matcher(text)
+        return if (m.find()) m.group().trim().trimEnd('.', ',', ';', ')') else text.trim().takeIf { it.startsWith("http") }
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val type = intent.type.orEmpty()
+                if (type.startsWith("text/")) {
+                    extractUrl(intent.getStringExtra(Intent.EXTRA_TEXT))?.let { sharedUrl = it }
+                } else {
+                    val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (uri != null) sharedUri = uri
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val data = intent.data ?: return
+                if (data.scheme == "content" || data.scheme == "file") sharedUri = data
+                else extractUrl(data.toString())?.let { sharedUrl = it }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+            askNotificationsOnce()
+        }
+        setContent { StenografTheme { StenografApp(this) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+}

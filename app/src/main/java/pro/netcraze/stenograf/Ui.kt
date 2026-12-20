@@ -1,0 +1,858 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+package pro.netcraze.stenograf
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import pro.netcraze.stenograf.engine.CpuTuning
+import pro.netcraze.stenograf.engine.SegmentationMode
+import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal val RuLocale = Locale.forLanguageTag("ru")
+internal fun formatDate(ms: Long, pattern: String = "d MMM, HH:mm"): String =
+    DateTimeFormatter.ofPattern(pattern, RuLocale).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
+
+internal fun toast(ctx: Context, text: String) = Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show()
+
+@Composable
+fun AppTopBar(
+    title: String,
+    subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    TopAppBar(
+        title = {
+            Column {
+                Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!subtitle.isNullOrBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        },
+        navigationIcon = {
+            if (onBack != null) IconButton(onClick = onBack) {
+                Icon(painterResource(R.drawable.ic_back), contentDescription = "Назад")
+            }
+        },
+        actions = actions,
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+    )
+}
+
+@Composable
+fun AppBottomBar(screen: String, onSelect: (String) -> Unit) {
+    NavigationBar(modifier = Modifier.height(70.dp), containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+        listOf("home" to ("Главная" to R.drawable.ic_home), "list" to ("Расшифровки" to R.drawable.ic_notes), "settings" to ("Настройки" to R.drawable.ic_settings)).forEach { (key, value) ->
+            NavigationBarItem(
+                selected = screen == key,
+                onClick = { onSelect(key) },
+                icon = { Icon(painterResource(value.second), contentDescription = value.first) },
+                label = { Text(value.first, style = MaterialTheme.typography.labelMedium) },
+            )
+        }
+    }
+}
+
+@Composable
+fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+    Text(text, style = MaterialTheme.typography.titleLarge, modifier = modifier.padding(top = 8.dp, bottom = 4.dp))
+}
+
+@Composable
+fun SoftCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+    ) { Column(Modifier.padding(16.dp), content = content) }
+}
+
+@Composable
+fun StatusPill(text: String, color: Color = MaterialTheme.colorScheme.primary, filled: Boolean = false) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (filled) color else color.copy(alpha = 0.12f),
+    ) {
+        Text(
+            text, style = MaterialTheme.typography.labelSmall,
+            color = if (filled) Color.White else color,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
+fun StenografApp(activity: MainActivity) {
+    val ctx = LocalContext.current
+    val dataVersion by Processor.dataVersion.collectAsState()
+    val job by Processor.state.collectAsState()
+    var screen by rememberSaveable { mutableStateOf("home") }
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var showLink by remember { mutableStateOf(false) }
+    var linkInitial by remember { mutableStateOf<String?>(null) }
+    var linkAutoProbe by remember { mutableStateOf(false) }
+    var summaries by remember { mutableStateOf<List<TranscriptSummary>>(emptyList()) }
+    var reconciled by remember { mutableStateOf(false) }
+
+    fun navigate(target: String) { if (target != screen) Processor.dismissState(); screen = target }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            if (!Processor.busy) {
+                runCatching { TranscriptStore.reconcile(ctx) }
+                runCatching { Storage.deleteRecursively(Storage.workDir(ctx)) }
+                runCatching {
+                    val now = System.currentTimeMillis()
+                    Storage.shareDir(ctx).listFiles()?.filter { now - it.lastModified() > 6 * 3600_000L }?.forEach { it.delete() }
+                }
+                AppLog.event(ctx, "I", "app_start", "version=${BuildConfig.VERSION_NAME}")
+            }
+        }
+        reconciled = true
+        Processor.bump()
+    }
+
+    LaunchedEffect(dataVersion, search, screen, reconciled) {
+        if (!reconciled) return@LaunchedEffect
+        summaries = withContext(Dispatchers.IO) { runCatching { TranscriptStore.list(ctx, search) }.getOrDefault(emptyList()) }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            Processor.submitFile(ctx, uri)
+            screen = "home"
+        }
+    }
+
+    LaunchedEffect(activity.sharedUri, reconciled) {
+        if (!reconciled) return@LaunchedEffect
+        val uri = activity.sharedUri
+        if (uri != null) {
+            activity.sharedUri = null
+            Processor.submitFile(ctx, uri)
+            screen = "home"
+        }
+    }
+    LaunchedEffect(activity.sharedUrl, reconciled) {
+        if (!reconciled) return@LaunchedEffect
+        val url = activity.sharedUrl
+        if (url != null) {
+            activity.sharedUrl = null
+            linkInitial = url; linkAutoProbe = true; showLink = true
+        }
+    }
+
+    BackHandler(enabled = screen in listOf("transcript", "logs", "licenses")) {
+        when (screen) {
+            "transcript" -> { selectedId = null; screen = "list" }
+            "logs", "licenses" -> screen = "settings"
+        }
+    }
+
+    when (screen) {
+        "transcript" -> {
+            val id = selectedId
+            if (id == null) { screen = "list" }
+            else TranscriptScreen(
+                activity = activity, transcriptId = id, dataVersion = dataVersion, job = job,
+                onBack = { selectedId = null; screen = "list" },
+                onDeleted = { selectedId = null; screen = "list"; Processor.bump() },
+                onOpenSettings = { selectedId = null; screen = "settings" },
+            )
+        }
+        "logs" -> LogsScreen(onBack = { screen = "settings" })
+        "licenses" -> LicensesScreen(onBack = { screen = "settings" })
+        "settings" -> SettingsScreen(
+            onBack = null,
+            onOpenLogs = { screen = "logs" },
+            onOpenLicenses = { screen = "licenses" },
+            onDataChanged = { Processor.bump() },
+            onNavigate = { navigate(it) },
+        )
+        else -> {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                topBar = {
+                    when (screen) {
+                        "home" -> AppTopBar("Стенограф", "расшифровка аудио и видео · офлайн")
+                        "list" -> AppTopBar("Расшифровки")
+                        else -> AppTopBar("Стенограф")
+                    }
+                },
+                bottomBar = { AppBottomBar(screen) { navigate(it) } },
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    when (screen) {
+                        "home" -> HomeScreen(
+                            ctx = ctx, summaries = summaries, job = job,
+                            onPickFile = { filePicker.launch(arrayOf("*/*")) },
+                            onOpenLink = { linkInitial = null; linkAutoProbe = false; showLink = true },
+                            onOpen = { id -> selectedId = id; screen = "transcript" },
+                            onAll = { screen = "list" },
+                            onCancel = { Processor.requestCancel() },
+                            onDismissJob = { Processor.dismissState() },
+                            onRetryFile = { filePicker.launch(arrayOf("*/*")) },
+                        )
+                        "list" -> HistoryScreen(
+                            ctx = ctx, summaries = summaries, search = search, onSearch = { search = it },
+                            onOpen = { id -> selectedId = id; screen = "transcript" },
+                            job = job, onCancel = { Processor.requestCancel() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showLink) {
+        LinkDialog(
+            ctx = ctx, initialUrl = linkInitial, autoProbe = linkAutoProbe,
+            onDismiss = { showLink = false; linkInitial = null; linkAutoProbe = false },
+            onStart = { info, action, formatId, formatExt ->
+                showLink = false; linkInitial = null; linkAutoProbe = false
+                Processor.submitLink(ctx, info, action, formatId, formatExt)
+                screen = "home"
+            },
+        )
+    }
+}
+
+@Composable
+fun HomeScreen(
+    ctx: Context, summaries: List<TranscriptSummary>, job: JobState?,
+    onPickFile: () -> Unit, onOpenLink: () -> Unit, onOpen: (String) -> Unit,
+    onAll: () -> Unit, onCancel: () -> Unit, onDismissJob: () -> Unit, onRetryFile: () -> Unit,
+) {
+    val busy = Processor.busy
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(20.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primary) {
+                            Icon(painterResource(R.drawable.ic_wave), contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.padding(10.dp).size(26.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("Расшифровать запись", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Text("файл, видео или ссылка", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f))
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onPickFile, enabled = !busy,
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_file), null, Modifier.size(19.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Файл или видео", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenLink, enabled = !busy,
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_link), null, Modifier.size(19.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Ссылка", maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Звук не покидает телефон: GigaAM‑v4 распознаёт речь, Gemma 4 E2B по кнопке оформляет текст. Интернет нужен только для скачивания по ссылке.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
+                }
+            }
+        }
+        if (job != null) {
+            item {
+                JobCard(job = job, onCancel = onCancel, onDismiss = onDismissJob, onOpen = { id -> onOpen(id) })
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("Последние расшифровки", Modifier.weight(1f))
+                if (summaries.isNotEmpty()) TextButton(onClick = onAll) { Text("Все · ${summaries.size}") }
+            }
+        }
+        if (summaries.isEmpty() && (job == null || job.status != "done")) {
+            item {
+                SoftCard {
+                    Text("Пока пусто", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Выберите аудио или видео из памяти телефона либо вставьте ссылку на YouTube/VK. Готовый текст можно скопировать, отправить или экспортировать в Markdown, TXT или SRT.",
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        items(summaries.take(4), key = { it.id }) { item ->
+            TranscriptCard(ctx, item, dataVersion = Processor.dataVersion.collectAsState().value, onClick = { onOpen(item.id) })
+        }
+    }
+}
+
+@Composable
+fun JobCard(job: JobState, onCancel: () -> Unit, onDismiss: () -> Unit, onOpen: (String) -> Unit) {
+    val active = job.status == "running"
+    SoftCard(Modifier.clip(RoundedCornerShape(16.dp))) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(job.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    when (job.status) {
+                        "running" -> job.stage
+                        "done" -> if (job.kind == "format") "Текст оформлен" else "Расшифровка готова"
+                        "cancelled" -> "Отменено"
+                        else -> "Ошибка"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (job.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (job.status != "running") {
+                TextButton(onClick = onDismiss) { Text("Скрыть") }
+            }
+        }
+        if (active) {
+            Spacer(Modifier.height(10.dp))
+            if (job.progress != null) {
+                LinearProgressIndicator(progress = { job.progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Spacer(Modifier.height(8.dp))
+            val meta = buildString {
+                if (job.detail.isNotBlank()) append(job.detail)
+                if (job.elapsedMs > 0) { if (isNotEmpty()) append(" · "); append("${"%.1f".format(job.elapsedMs / 1000.0)} с") }
+                if (job.chunks > 0) { if (isNotEmpty()) append(" · "); append("фрагмент ${job.chunkIndex}/${job.chunks}") }
+                if (job.generatedChars > 0) { if (isNotEmpty()) append(" · "); append("${job.generatedChars} симв.") }
+                if (job.tokensPerSec > 0) { if (isNotEmpty()) append(" · "); append("${"%.1f".format(job.tokensPerSec)} ток/с (оценка)") }
+            }
+            if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Отменить") }
+        }
+        if (job.status == "error") {
+            Spacer(Modifier.height(6.dp))
+            Text(job.message ?: "Не удалось обработать запись", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+        }
+        if (job.status == "done" && job.transcriptId != null) {
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = { onOpen(job.transcriptId) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                Text(if (job.kind == "format") "Открыть оформленный текст" else "Открыть расшифровку")
+            }
+        }
+    }
+}
+
+@Composable
+fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onClick: () -> Unit) {
+    val snippet by produceState("", item.id, dataVersion, item.hasAi) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val dir = Storage.transcriptDir(ctx, item.id)
+                val f = if (item.hasAi) File(dir, "structured.md") else File(dir, "formatted.md")
+                val text = if (f.isFile) f.readText(Charsets.UTF_8) else File(dir, "original.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else "" }
+                text.replace(Regex("\\s+"), " ").trim().take(130)
+            }.getOrDefault("")
+        }
+    }
+    SoftCard(Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick)) {
+        Row(verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    buildString {
+                        append(formatDate(item.createdAt))
+                        if (item.durationMs > 0) append(" · ${Storage.formatDuration(item.durationMs)}")
+                    },
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(18.dp).padding(top = 2.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            StatusPill(if (item.sourceType == "LINK") "Ссылка" else "Файл", Muted)
+            if (item.status == "done") {
+                if (item.hasAi) StatusPill("Оформлено", Terracotta)
+            } else {
+                val (txt, col) = when (item.status) {
+                    "queued" -> "В очереди" to Muted
+                    "processing", "formatting" -> "Обработка…" to Terracotta
+                    "error" -> "Ошибка" to ErrorRed
+                    else -> item.status to Muted
+                }
+                StatusPill(txt, col)
+            }
+        }
+        if (snippet.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(snippet, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        if (item.status == "error" && !item.error.isNullOrBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(item.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+fun HistoryScreen(
+    ctx: Context, summaries: List<TranscriptSummary>, search: String, onSearch: (String) -> Unit,
+    onOpen: (String) -> Unit, job: JobState?, onCancel: () -> Unit,
+) {
+    val dataVersion by Processor.dataVersion.collectAsState()
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            OutlinedTextField(
+                value = search, onValueChange = onSearch,
+                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                placeholder = { Text("Поиск по названию и тексту") },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_notes), null, Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (search.isNotEmpty()) IconButton(onClick = { onSearch("") }) { Icon(painterResource(R.drawable.ic_close), "Очистить", Modifier.size(18.dp)) }
+                },
+                shape = RoundedCornerShape(14.dp),
+            )
+        }
+        if (job != null && job.status == "running") {
+            item { JobCard(job = job, onCancel = onCancel, onDismiss = { Processor.dismissState() }, onOpen = { onOpen(it) }) }
+        }
+        if (summaries.isEmpty()) {
+            item {
+                SoftCard {
+                    Text(if (search.isBlank()) "Расшифровок пока нет" else "Ничего не найдено", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(if (search.isBlank()) "Добавьте файл или ссылку на главной." else "Попробуйте изменить запрос.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        items(summaries, key = { it.id }) { item ->
+            TranscriptCard(ctx, item, dataVersion, onClick = { onOpen(item.id) })
+        }
+    }
+}
+
+data class StorageStats(
+    val transcripts: Long, val temp: Long, val logs: Long, val asr: Long, val vad: Long, val llm: Long,
+) {
+    val total: Long get() = transcripts + temp + logs + asr + vad + llm
+}
+
+object StorageInspector {
+    fun collect(ctx: Context): StorageStats {
+        val models = Storage.dirSize(Storage.modelsDir(ctx))
+        val vad = Storage.dirSize(Storage.vadDir(ctx))
+        val llm = Storage.dirSize(Storage.llmDir(ctx))
+        val asr = (models - vad - llm).coerceAtLeast(0)
+        return StorageStats(
+            transcripts = Storage.dirSize(Storage.transcriptsDir(ctx)) + Storage.dirSize(Storage.dbFile(ctx)) + Storage.dirSize(File(ctx.filesDir, "transcripts.db-wal")) + Storage.dirSize(File(ctx.filesDir, "transcripts.db-shm")),
+            temp = Storage.dirSize(Storage.workDir(ctx)) + Storage.dirSize(Storage.shareDir(ctx)) + Storage.dirSize(File(ctx.cacheDir, "llm")),
+            logs = AppLog.size(ctx),
+            asr = asr, vad = vad, llm = llm,
+        )
+    }
+}
+
+@Composable
+fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses: () -> Unit, onDataChanged: () -> Unit, onNavigate: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val dataVersion by Processor.dataVersion.collectAsState()
+    var segmentation by remember { mutableStateOf(AppPrefs.segmentation(ctx)) }
+    var llmInstalled by remember { mutableStateOf(LlmModel.isInstalled(ctx)) }
+    var llmVersion by remember { mutableIntStateOf(0) }
+    var storage by remember { mutableStateOf(StorageInspector.collect(ctx)) }
+    var llmBusy by remember { mutableStateOf<String?>(null) }
+    var llmProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    val llmCancel = remember { AtomicBoolean(false) }
+    var confirmDeleteAll by remember { mutableStateOf(false) }
+    var confirmWipe by remember { mutableStateOf(false) }
+    val importLlm = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            llmBusy = "Импорт модели Gemma 4 E2B"; llmProgress = 0L to LlmModel.EXPECTED_BYTES; llmCancel.set(false)
+            scope.launch {
+                val err = withContext(Dispatchers.IO) {
+                    runCatching { LlmModel.importFromUri(ctx, uri, { p -> scope.launch(Dispatchers.Main) { llmProgress = (p.toLong() * LlmModel.EXPECTED_BYTES / 100) to LlmModel.EXPECTED_BYTES } }, { llmCancel.get() }) }
+                        .exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) "Импорт отменён" else (it.message ?: "Не удалось импортировать модель") }
+                }
+                llmBusy = null; llmProgress = null; llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
+                if (err != null) toast(ctx, err)
+            }
+        }
+    }
+
+    LaunchedEffect(dataVersion, llmVersion) {
+        storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { AppTopBar("Настройки", onBack = onBack) },
+        bottomBar = { AppBottomBar("settings", onSelect = onNavigate) },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item { SectionTitle("Распознавание") }
+            item {
+                SoftCard {
+                    SettingRow("Модель", "GigaAM‑v4 CTC E2E · INT8")
+                    HorizontalDivider(Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingRow("Процессор", CpuTuning.summary(ctx))
+                    HorizontalDivider(Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Text("Нарезка длинной речи", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = segmentation == SegmentationMode.WINDOWS_22S,
+                            onClick = { segmentation = SegmentationMode.WINDOWS_22S; AppPrefs.setSegmentation(ctx, segmentation) },
+                            label = { Text("22 с · 4 слова") },
+                        )
+                        FilterChip(
+                            selected = segmentation == SegmentationMode.VAD,
+                            onClick = { segmentation = SegmentationMode.VAD; AppPrefs.setSegmentation(ctx, segmentation) },
+                            label = { Text("GigaAM VAD") },
+                        )
+                    }
+                    Text(
+                        when (segmentation) {
+                            SegmentationMode.WINDOWS_22S -> "Проверенный режим: окна 22 секунды с перекрытием четырёх слов. Не зависит от шума и пауз."
+                            SegmentationMode.VAD -> "Экспериментально: детектор речи находит фрагменты до 30 секунд и пропускает тишину, даёт отдельные таймкоды. Сравните качество и скорость на своих записях."
+                        },
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            item { SectionTitle("Оформление текста") }
+            item {
+                SoftCard {
+                    SettingRow("Модель", "Gemma 4 E2B IT · LiteRT‑LM")
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (llmInstalled) "Установлена · 2.48 ГБ · запуск на CPU, только по кнопке «Оформить»."
+                        else "Не установлена. Нужна только для кнопки «Оформить»: абзацы, заголовки, списки, чистка оговорок. Оригинал не изменяется.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    if (llmBusy != null) {
+                        Text(llmBusy!!, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.height(6.dp))
+                        val p = llmProgress
+                        if (p != null) {
+                            LinearProgressIndicator(progress = { if (p.second > 0) (p.first.toFloat() / p.second).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(4.dp))
+                            Text("${Storage.formatBytes(p.first)} из ${Storage.formatBytes(p.second)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = { llmCancel.set(true) }, modifier = Modifier.fillMaxWidth()) { Text("Отменить") }
+                    } else if (!llmInstalled) {
+                        Button(
+                            onClick = {
+                                llmCancel.set(false); llmBusy = "Скачивание Gemma 4 E2B"; llmProgress = 0L to LlmModel.EXPECTED_BYTES
+                                scope.launch {
+                                    val err = withContext(Dispatchers.IO) {
+                                        runCatching { LlmModel.download(ctx, { done, total -> scope.launch(Dispatchers.Main) { llmProgress = done to total } }, { llmCancel.get() }) }
+                                            .exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) "Скачивание отменено" else (it.message ?: "Не удалось скачать модель") }
+                                    }
+                                    llmBusy = null; llmProgress = null; llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
+                                    if (err != null) toast(ctx, err)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+                        ) { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Скачать модель · 2.48 ГБ") }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = { importLlm.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) { Text("Импортировать файл .litertlm") }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { LlmModel.delete(ctx) }
+                                    llmInstalled = LlmModel.isInstalled(ctx); llmVersion++; Processor.bump(); toast(ctx, "Модель Gemma удалена")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Удалить модель Gemma") }
+                    }
+                }
+            }
+
+            item { SectionTitle("Данные и хранилище") }
+            item {
+                SoftCard {
+                    StorageRow("Расшифровки и индекс", storage.transcripts)
+                    StorageRow("Временные файлы", storage.temp)
+                    StorageRow("Логи", storage.logs)
+                    StorageRow("GigaAM‑v4", storage.asr)
+                    StorageRow("GigaAM VAD", storage.vad)
+                    StorageRow("Gemma 4 E2B", storage.llm)
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StorageRow("Всего в приложении", storage.total, bold = true)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    if (Processor.busy) { toast(ctx, "Идёт обработка — очистка временных файлов недоступна"); return@launch }
+                                    withContext(Dispatchers.IO) {
+                                        Storage.deleteRecursively(Storage.workDir(ctx))
+                                        Storage.shareDir(ctx).listFiles()?.forEach { it.delete() }
+                                        Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
+                                    }
+                                    storage = StorageInspector.collect(ctx); toast(ctx, "Временные файлы очищены")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Временные", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { AppLog.clear(ctx) }
+                                    storage = StorageInspector.collect(ctx); toast(ctx, "Логи очищены")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Логи", maxLines = 1) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenLogs, modifier = Modifier.fillMaxWidth()) {
+                        Icon(painterResource(R.drawable.ic_log), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Открыть лог приложения")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { confirmDeleteAll = true }, enabled = !Processor.busy, modifier = Modifier.fillMaxWidth()) { Text("Удалить все расшифровки") }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { confirmWipe = true }, enabled = !Processor.busy,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Удалить все данные") }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Экспортированные файлы и сохранённые в «Загрузках» видео и аудио при очистке не удаляются.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            item { SectionTitle("О приложении") }
+            item {
+                SoftCard {
+                    SettingRow("Версия", BuildConfig.VERSION_NAME)
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(Modifier.fillMaxWidth().clickable { onOpenLicenses() }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Лицензии и компоненты", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("Локальное приложение без сервера, аккаунтов и синхронизации. Тексты и настройки хранятся только на устройстве.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+
+    if (confirmDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAll = false },
+            title = { Text("Удалить все расшифровки?") },
+            text = { Text("Будут удалены все тексты, оформленные варианты, таймкоды и индекс поиска. Действие необратимо.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteAll = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            if (Processor.busy) return@withContext
+                            TranscriptStore.deleteAll(ctx); Processor.bump()
+                        }
+                        onDataChanged(); toast(ctx, "Все расшифровки удалены")
+                    }
+                }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteAll = false }) { Text("Отмена") } },
+        )
+    }
+    if (confirmWipe) {
+        var alsoLlm by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { confirmWipe = false },
+            title = { Text("Удалить все данные приложения?") },
+            text = {
+                Column {
+                    Text("Будут удалены расшифровки, индекс, логи, настройки и временные файлы. Действие необратимо.")
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { alsoLlm = !alsoLlm }) {
+                        Checkbox(checked = alsoLlm, onCheckedChange = { alsoLlm = it })
+                        Text("Удалить также модель Gemma 4 E2B (2.48 ГБ)")
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("GigaAM‑v4 при необходимости снова установится из APK без интернета. Экспортированные файлы и «Загрузки» не затрагиваются.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmWipe = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            if (Processor.busy) return@withContext
+                            TranscriptStore.deleteAll(ctx)
+                            AppLog.clear(ctx)
+                            Storage.deleteRecursively(Storage.workDir(ctx))
+                            Storage.shareDir(ctx).listFiles()?.forEach { it.delete() }
+                            Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
+                            if (alsoLlm) LlmModel.delete(ctx)
+                            ctx.getSharedPreferences("stenograf", Context.MODE_PRIVATE).edit().clear().apply()
+                            ctx.getSharedPreferences("stenograf_engine", Context.MODE_PRIVATE).edit().clear().apply()
+                            Storage.deleteRecursively(Storage.workDir(ctx))
+                            Storage.deleteRecursively(Storage.transcriptsDir(ctx))
+                            AppLog.event(ctx, "I", "data_wiped", "llmDeleted=$alsoLlm")
+                        }
+                        segmentation = AppPrefs.segmentation(ctx); llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
+                        storage = StorageInspector.collect(ctx); onDataChanged(); toast(ctx, "Данные приложения удалены")
+                    }
+                }) { Text("Удалить всё", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmWipe = false }) { Text("Отмена") } },
+        )
+    }
+}
+
+@Composable
+private fun SettingRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(108.dp))
+        Text(value, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun StorageRow(label: String, bytes: Long, bold: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
+        Text(Storage.formatBytes(bytes), style = MaterialTheme.typography.bodyMedium, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal)
+    }
+}
+
+@Composable
+fun LogsScreen(onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var text by remember { mutableStateOf("") }
+    var version by remember { mutableIntStateOf(0) }
+    LaunchedEffect(version) { text = withContext(Dispatchers.IO) { AppLog.read(ctx) } }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            AppTopBar("Лог приложения", onBack = onBack, actions = {
+                IconButton(onClick = {
+                    val share = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text.ifBlank { "Лог пуст" }) }
+                    ctx.startActivity(Intent.createChooser(share, "Отправить лог"))
+                }, enabled = text.isNotBlank()) { Icon(painterResource(R.drawable.ic_share), "Поделиться логом") }
+                IconButton(onClick = {
+                    scope.launch { withContext(Dispatchers.IO) { AppLog.clear(ctx) }; version++; toast(ctx, "Лог очищен") }
+                }) { Icon(painterResource(R.drawable.ic_delete), "Очистить лог") }
+            })
+        },
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
+            Text("Только технические события: этапы, время, скорости, память, ошибки. Без текста расшифровок, аудио и ссылок.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxSize()) {
+                if (text.isBlank()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Лог пуст", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                else SelectionContainer {
+                    Text(text, fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LicensesScreen(onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val text by produceState("Загрузка…") {
+        value = withContext(Dispatchers.IO) {
+            val asset = runCatching { ctx.assets.open("licenses.txt").bufferedReader(Charsets.UTF_8).use { it.readText() } }.getOrDefault("")
+            """
+Стенограф — локальная расшифровка аудио и видео.
+
+GigaAM-v4 — © SberDevices / ai-sage, лицензия MIT.
+GigaAM VAD — © SberDevices / ai-sage, ONNX-экспорт istupakov, лицензия MIT.
+Gemma 4 E2B — © Google, лицензия Apache-2.0 (модель загружается отдельно).
+LiteRT-LM — © Google, Apache-2.0.
+ONNX Runtime — © Microsoft, MIT.
+FFmpegKit maintained fork / FFmpeg — LGPL-3.0 (audio-вариант, без GPL-сборки).
+yt-dlp — Unlicense; yt-dlp-android — MIT (включает Python и Chaquopy).
+Jetpack Compose / AndroidX — Apache-2.0.
+
+--- Тексты лицензий из APK ---
+
+""".trimIndent() + "\n\n" + asset
+        }
+    }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { AppTopBar("Лицензии", onBack = onBack) },
+    ) { padding ->
+        SelectionContainer {
+            Text(text, style = MaterialTheme.typography.bodySmall, lineHeight = 18.sp, modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp))
+        }
+    }
+}
