@@ -15,6 +15,7 @@ class StorageLogicTest {
     @Test fun formatBytesAndDuration() {
         assertEquals("512 Б", Storage.formatBytes(512))
         assertTrue(Storage.formatBytes(2L * 1024 * 1024).contains("МБ"))
+        assertEquals("2.48 ГБ", Storage.formatBytes(2_481_831_936L))
         assertEquals("0:00", Storage.formatDuration(0))
         assertEquals("1:01", Storage.formatDuration(61_000))
         assertEquals("1:01:01", Storage.formatDuration(3_661_000))

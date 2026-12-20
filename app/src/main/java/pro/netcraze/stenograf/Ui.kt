@@ -12,11 +12,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.key
@@ -76,7 +76,7 @@ fun AppTopBar(
 
 @Composable
 fun AppBottomBar(screen: String, onSelect: (String) -> Unit) {
-    NavigationBar(modifier = Modifier.height(70.dp), containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+    NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
         listOf("home" to ("Главная" to R.drawable.ic_home), "list" to ("Расшифровки" to R.drawable.ic_notes), "settings" to ("Настройки" to R.drawable.ic_settings)).forEach { (key, value) ->
             NavigationBarItem(
                 selected = screen == key,
@@ -111,7 +111,7 @@ fun StatusPill(text: String, color: Color = MaterialTheme.colorScheme.primary, f
     ) {
         Text(
             text, style = MaterialTheme.typography.labelSmall,
-            color = if (filled) Color.White else color,
+            color = if (filled) MaterialTheme.colorScheme.onPrimary else color,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -130,6 +130,7 @@ fun StenografApp(activity: MainActivity) {
     var linkAutoProbe by remember { mutableStateOf(false) }
     var summaries by remember { mutableStateOf<List<TranscriptSummary>>(emptyList()) }
     var reconciled by remember { mutableStateOf(false) }
+    val settingsListState = rememberLazyListState()
 
     fun navigate(target: String) { if (target != screen) Processor.dismissState(); screen = target }
 
@@ -152,7 +153,8 @@ fun StenografApp(activity: MainActivity) {
 
     LaunchedEffect(dataVersion, search, screen, reconciled) {
         if (!reconciled) return@LaunchedEffect
-        summaries = withContext(Dispatchers.IO) { runCatching { TranscriptStore.list(ctx, search) }.getOrDefault(emptyList()) }
+        val query = if (screen == "list") search else ""
+        summaries = withContext(Dispatchers.IO) { runCatching { TranscriptStore.list(ctx, query) }.getOrDefault(emptyList()) }
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -233,6 +235,7 @@ fun StenografApp(activity: MainActivity) {
             onOpenLicenses = { screen = "licenses" },
             onDataChanged = { Processor.bump() },
             onNavigate = { navigate(it) },
+            listState = settingsListState,
         )
         else -> {
             Scaffold(
@@ -256,7 +259,6 @@ fun StenografApp(activity: MainActivity) {
                             onAll = { screen = "list" },
                             onCancel = { Processor.requestCancel() },
                             onDismissJob = { Processor.dismissState() },
-                            onRetryFile = { filePicker.launch(arrayOf("*/*")) },
                         )
                         "list" -> HistoryScreen(
                             ctx = ctx, summaries = summaries, search = search, onSearch = { search = it },
@@ -286,7 +288,7 @@ fun StenografApp(activity: MainActivity) {
 fun HomeScreen(
     ctx: Context, summaries: List<TranscriptSummary>, job: JobState?, ready: Boolean,
     onPickFile: () -> Unit, onOpenLink: () -> Unit, onOpen: (String) -> Unit,
-    onAll: () -> Unit, onCancel: () -> Unit, onDismissJob: () -> Unit, onRetryFile: () -> Unit,
+    onAll: () -> Unit, onCancel: () -> Unit, onDismissJob: () -> Unit,
 ) {
     val busy = Processor.busy || job?.status == "running" || !ready
     val dataVersion by Processor.dataVersion.collectAsState()
@@ -354,7 +356,13 @@ fun HomeScreen(
                 if (summaries.isNotEmpty()) TextButton(onClick = onAll) { Text("Все · ${summaries.size}") }
             }
         }
-        if (summaries.isEmpty() && (job == null || job.status != "done")) {
+        if (summaries.isEmpty() && !ready) {
+            item {
+                SoftCard {
+                    Text("Загрузка…", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else if (summaries.isEmpty() && (job == null || job.status != "done")) {
             item {
                 SoftCard {
                     Text("Пока пусто", style = MaterialTheme.typography.titleMedium)
@@ -428,7 +436,9 @@ fun JobCard(job: JobState, onCancel: () -> Unit, onDismiss: () -> Unit, onOpen: 
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (openable) {
-                    OutlinedButton(onClick = { onOpen(job.transcriptId!!) }, modifier = Modifier.weight(1f)) { Text("Открыть текст") }
+                    OutlinedButton(onClick = { onOpen(job.transcriptId!!) }, modifier = Modifier.weight(1f)) {
+                        Text(if (job.kind == "format") "Открыть текст" else "Открыть расшифровку", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text("Отменить") }
             }
@@ -452,9 +462,10 @@ fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onC
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val dir = Storage.transcriptDir(ctx, item.id)
+                val finalFile = File(dir, "structured.md").takeIf { it.isFile && it.length() > 0 }
                 val name = when (item.aiState) {
                     "done" -> "structured.md"
-                    "partial" -> "structured.partial.md"
+                    "partial" -> if (finalFile != null) "structured.md" else "structured.partial.md"
                     else -> "formatted.md"
                 }
                 val f = File(dir, name)
@@ -487,20 +498,21 @@ fun TranscriptCard(ctx: Context, item: TranscriptSummary, dataVersion: Long, onC
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusPill(if (item.sourceType == "LINK") "Ссылка" else "Файл", Muted)
+            StatusPill(if (item.sourceType == "LINK") "Ссылка" else "Файл", MaterialTheme.colorScheme.onSurfaceVariant)
             if (item.status == "formatting") {
-                StatusPill("Оформление…", Terracotta)
+                StatusPill("Оформление…", MaterialTheme.colorScheme.primary)
             } else if (item.status == "done") {
                 when (item.aiState) {
-                    "done" -> StatusPill("Оформлено", Terracotta)
-                    "partial" -> StatusPill("Оформлено частично" + if (item.aiTotal > 0) " · ${item.aiDone}/${item.aiTotal}" else "", Terracotta)
+                    "done" -> StatusPill("Оформлено", MaterialTheme.colorScheme.primary)
+                    "partial" -> StatusPill("Оформлено частично" + if (item.aiTotal > 0) " · ${item.aiDone}/${item.aiTotal}" else "", MaterialTheme.colorScheme.primary)
                 }
             } else {
                 val (txt, col) = when (item.status) {
-                    "queued" -> "В очереди" to Muted
-                    "processing" -> "Распознавание…" to Terracotta
-                    "error" -> "Ошибка" to ErrorRed
-                    else -> item.status to Muted
+                    "queued" -> "В очереди" to MaterialTheme.colorScheme.onSurfaceVariant
+                    "processing" -> "Распознавание…" to MaterialTheme.colorScheme.primary
+                    "cancelled" -> "Отменено" to MaterialTheme.colorScheme.onSurfaceVariant
+                    "error" -> "Ошибка" to MaterialTheme.colorScheme.error
+                    else -> item.status to MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 StatusPill(txt, col)
             }
@@ -583,7 +595,10 @@ object StorageInspector {
 }
 
 @Composable
-fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses: () -> Unit, onDataChanged: () -> Unit, onNavigate: (String) -> Unit) {
+fun SettingsScreen(
+    onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses: () -> Unit,
+    onDataChanged: () -> Unit, onNavigate: (String) -> Unit, listState: LazyListState,
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val dataVersion by Processor.dataVersion.collectAsState()
@@ -609,6 +624,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
         bottomBar = { AppBottomBar("settings", onSelect = onNavigate) },
     ) { padding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -828,10 +844,11 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                 TextButton(onClick = {
                     confirmDeleteAll = false
                     scope.launch {
+                        var deleted = false
                         withContext(Dispatchers.IO) {
-                            if (Processor.busy) return@withContext
-                            TranscriptStore.deleteAll(ctx); Processor.bump()
+                            if (!Processor.busy && !llmState.running) { TranscriptStore.deleteAll(ctx); deleted = true }
                         }
+                        if (!deleted) { toast(ctx, "Идёт обработка — повторите позже"); return@launch }
                         onDataChanged(); toast(ctx, "Все расшифровки удалены")
                     }
                 }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
@@ -846,7 +863,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
             title = { Text("Удалить все данные приложения?") },
             text = {
                 Column {
-                    Text("Будут удалены расшифровки, индекс, логи, настройки и временные файлы. Действие необратимо.")
+                    Text("Будут удалены расшифровки, индекс, логи, настройки, временные файлы и распакованная модель GigaAM‑v4. Действие необратимо.")
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { alsoLlm = !alsoLlm }) {
                         Checkbox(checked = alsoLlm, onCheckedChange = { alsoLlm = it })
@@ -860,22 +877,33 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                 TextButton(onClick = {
                     confirmWipe = false
                     scope.launch {
+                        var wiped = false
                         withContext(Dispatchers.IO) {
-                            if (Processor.busy) return@withContext
+                            if (Processor.busy || llmState.running) return@withContext
                             TranscriptStore.deleteAll(ctx)
                             AppLog.clear(ctx)
                             Storage.deleteRecursively(Storage.workDir(ctx))
                             Storage.shareDir(ctx).listFiles()?.forEach { it.delete() }
                             Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
+                            Storage.deleteRecursively(File(ctx.cacheDir, "chaquopy"))
+                            Storage.deleteRecursively(Storage.vadDir(ctx))
+                            Storage.modelsDir(ctx).listFiles()?.forEach { f ->
+                                if (f.name != "llm") { if (f.isDirectory) Storage.deleteRecursively(f) else f.delete() }
+                            }
                             if (alsoLlm) LlmModel.deleteAll(ctx)
                             ctx.getSharedPreferences("stenograf", Context.MODE_PRIVATE).edit().clear().apply()
                             ctx.getSharedPreferences("stenograf_engine", Context.MODE_PRIVATE).edit().clear().apply()
-                            Storage.deleteRecursively(Storage.workDir(ctx))
                             Storage.deleteRecursively(Storage.transcriptsDir(ctx))
                             AppLog.event(ctx, "I", "data_wiped", "llmDeleted=$alsoLlm")
+                            wiped = true
                         }
-                        segmentation = AppPrefs.segmentation(ctx); LlmInstaller.clearNotice()
-                        storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }; onDataChanged(); toast(ctx, "Данные приложения удалены")
+                        if (!wiped) { toast(ctx, "Идёт обработка — повторите позже"); return@launch }
+                        segmentation = AppPrefs.segmentation(ctx)
+                        llmBackend = AppPrefs.llmBackend(ctx)
+                        llmMtp = AppPrefs.llmMtp(ctx)
+                        LlmInstaller.clearNotice()
+                        storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
+                        onDataChanged(); toast(ctx, "Данные приложения удалены")
                     }
                 }) { Text("Удалить всё", color = MaterialTheme.colorScheme.error) }
             },
@@ -900,12 +928,29 @@ private fun StorageRow(label: String, bytes: Long, bold: Boolean = false) {
     }
 }
 
+/** Делит большой текст на небольшие блоки для ленивого списка, не разрывая строки. */
+private fun textBlocks(text: String, limit: Int = 2400): List<String> {
+    if (text.isEmpty()) return emptyList()
+    val blocks = ArrayList<String>()
+    val sb = StringBuilder()
+    for (line in text.lineSequence()) {
+        if (sb.isNotEmpty() && sb.length + line.length + 1 > limit) {
+            blocks += sb.toString(); sb.setLength(0)
+        }
+        if (sb.isNotEmpty()) sb.append('\n')
+        sb.append(line)
+    }
+    if (sb.isNotEmpty()) blocks += sb.toString()
+    return blocks
+}
+
 @Composable
 fun LogsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
     var version by remember { mutableIntStateOf(0) }
+    val blocks = remember(text) { textBlocks(text) }
     LaunchedEffect(version) { text = withContext(Dispatchers.IO) { AppLog.read(ctx) } }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -926,8 +971,12 @@ fun LogsScreen(onBack: () -> Unit) {
             Spacer(Modifier.height(10.dp))
             Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxSize()) {
                 if (text.isBlank()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Лог пуст", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                else SelectionContainer {
-                    Text(text, fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp))
+                else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp)) {
+                    items(blocks) { block ->
+                        SelectionContainer {
+                            Text(block, fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp)
+                        }
+                    }
                 }
             }
         }
@@ -957,12 +1006,17 @@ Jetpack Compose / AndroidX — Apache-2.0.
 """.trimIndent() + "\n\n" + asset
         }
     }
+    val blocks = remember(text) { textBlocks(text) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = { AppTopBar("Лицензии", onBack = onBack) },
     ) { padding ->
-        SelectionContainer {
-            Text(text, style = MaterialTheme.typography.bodySmall, lineHeight = 18.sp, modifier = Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp))
+        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp)) {
+            items(blocks) { block ->
+                SelectionContainer {
+                    Text(block, style = MaterialTheme.typography.bodySmall, lineHeight = 18.sp)
+                }
+            }
         }
     }
 }

@@ -45,6 +45,8 @@ data class Transcript(
     val segments: List<AsrSegment>,
     val metrics: JSONObject,
     val error: String?,
+    /** true, когда поверх готового structured.md идёт пересборка и показан прежний полный текст. */
+    val aiRebuilding: Boolean = false,
 ) {
     fun summary() = TranscriptSummary(id, title, createdAt, durationMs, sourceType, sourceName, status, aiState, aiDone, aiTotal, error)
 }
@@ -313,9 +315,12 @@ object TranscriptStore {
         val partialFile = File(dir, "structured.partial.md")
         val finalAi = if (finalFile.isFile && finalFile.length() > 0) finalFile.readText(Charsets.UTF_8) else null
         val partialAi = if (partialFile.isFile && partialFile.length() > 0) partialFile.readText(Charsets.UTF_8) else null
+        val rebuilding = base.aiState == "partial" && finalAi != null && partialAi != null
         val (ai, state) = when {
             base.aiState == "done" && finalAi != null -> finalAi to "done"
-            base.aiState != "none" && partialAi != null -> partialAi to "partial"
+            // При пересборке поверх готового текста старый structured.md остаётся видимым,
+            // а прогресс новой версии хранится в partial/ai и продолжается по кнопке «Продолжить».
+            base.aiState != "none" && partialAi != null -> (if (finalAi != null) finalAi else partialAi) to "partial"
             finalAi != null -> finalAi to "done"
             else -> null to "none"
         }
@@ -333,7 +338,8 @@ object TranscriptStore {
             sourceUrl = if (!meta.has("sourceUrl") || meta.isNull("sourceUrl")) null else meta.optString("sourceUrl", null),
             status = base.status, originalText = original, formattedText = formatted, aiText = ai,
             aiState = state, aiDone = base.aiDone, aiTotal = base.aiTotal,
-            segments = segs, metrics = meta.optJSONObject("metrics") ?: JSONObject(), error = base.error
+            segments = segs, metrics = meta.optJSONObject("metrics") ?: JSONObject(), error = base.error,
+            aiRebuilding = rebuilding,
         )
     }
 
@@ -443,12 +449,34 @@ object TranscriptStore {
                     }
                 }
                 "partial" -> {
+                    val rec = if (aiDir.exists()) assembleFromAi(aiDir) else null
                     if (hasFinal) {
-                        // Процесс убит после записи structured.md, но до обновления БД: готовый текст важнее partial.
-                        setAi("done")
-                        partialFile.delete(); Storage.deleteRecursively(aiDir)
+                        val finalText = runCatching { finalFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
+                        val newComplete = rec != null && (rec.second >= rec.third || rec.first.trim() == finalText)
+                        if (newComplete) {
+                            // Процесс убит после готовности всех фрагментов/записи structured.md, но до обновления БД.
+                            val finalized = rec!!.first.trim() == finalText || runCatching { writeAtomic(finalFile, rec.first) }.isSuccess
+                            if (finalized) {
+                                setAi("done")
+                                partialFile.delete(); Storage.deleteRecursively(aiDir)
+                            }
+                        } else if (rec != null && rec.second < rec.third) {
+                            // Идёт пересборка поверх прежнего готового текста: сохраняем и structured.md, и прогресс в ai/.
+                            var progressChanged = false
+                            val savedPartial = if (partialFile.isFile) runCatching { partialFile.readText(Charsets.UTF_8).trim() }.getOrNull() else null
+                            if (savedPartial != rec.first.trim()) {
+                                partialFile.writeText(rec.first, Charsets.UTF_8); progressChanged = true
+                            }
+                            if (s.aiDone != rec.second || s.aiTotal != rec.third) {
+                                setAi("partial", rec.second, rec.third); progressChanged = true
+                            }
+                            if (progressChanged) { fixed++; changed = true }
+                        } else {
+                            // Восстановить прогресс пересборки не из чего: готовый structured.md важнее.
+                            setAi("done")
+                            partialFile.delete(); Storage.deleteRecursively(aiDir)
+                        }
                     } else if (!hasPartial) {
-                        val rec = if (aiDir.exists()) assembleFromAi(aiDir) else null
                         if (rec != null) {
                             partialFile.writeText(rec.first, Charsets.UTF_8)
                             if (s.aiDone != rec.second || s.aiTotal != rec.third) setAi("partial", rec.second, rec.third)
@@ -456,9 +484,8 @@ object TranscriptStore {
                         } else {
                             setAi("none"); Storage.deleteRecursively(aiDir)
                         }
-                    } else if (aiDir.exists()) {
-                        val rec = assembleFromAi(aiDir)
-                        if (rec != null && (s.aiDone != rec.second || s.aiTotal != rec.third)) setAi("partial", rec.second, rec.third)
+                    } else if (rec != null && (s.aiDone != rec.second || s.aiTotal != rec.third)) {
+                        setAi("partial", rec.second, rec.third)
                     }
                 }
                 else -> {

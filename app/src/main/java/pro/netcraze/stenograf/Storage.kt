@@ -4,6 +4,7 @@ import android.content.Context
 import pro.netcraze.stenograf.engine.Mel
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 object Assets {
     const val VAD_ASSET = "gigaam_vad.onnx"
@@ -89,12 +90,12 @@ object Storage {
     fun deleteRecursively(dir: File): Boolean = if (!dir.exists()) true else dir.deleteRecursively()
 
     fun formatBytes(bytes: Long): String {
-        if (bytes < 1024) return "$bytes Б"
-        val kb = bytes / 1024.0
-        if (kb < 1024) return "%.1f КБ".format(kb)
-        val mb = kb / 1024.0
-        if (mb < 1024) return "%.1f МБ".format(mb)
-        return "%.2f ГБ".format(mb / 1024.0)
+        if (bytes < 1000) return "$bytes Б"
+        val kb = bytes / 1000.0
+        if (kb < 1000) return "%.1f КБ".format(Locale.ROOT, kb)
+        val mb = kb / 1000.0
+        if (mb < 1000) return "%.1f МБ".format(Locale.ROOT, mb)
+        return "%.2f ГБ".format(Locale.ROOT, mb / 1000.0)
     }
 
     fun formatDuration(ms: Long): String {

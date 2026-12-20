@@ -221,7 +221,7 @@ object Processor {
         } catch (e: CancellationException) {
             val id = transcriptId
             if (req.kind == "asr") {
-                TranscriptStore.updateStatus(ctx, id, "error", "Отменено пользователем")
+                TranscriptStore.updateStatus(ctx, id, "cancelled")
                 AppLog.event(ctx, "I", "job_cancelled", "kind=asr elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 emit("Отменено", null, "", "cancelled", "Отменено пользователем")
             } else {
@@ -415,7 +415,8 @@ object Processor {
                     metrics.put("totalMs", totalMs)
                     metrics.put("availMemBeforeMb", availBefore)
                     metrics.put("availMemAfterMb", availMemMb(ctx))
-                    metrics.put("processor", android.os.Build.SOC_MODEL.ifBlank { android.os.Build.HARDWARE })
+                    val soc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) android.os.Build.SOC_MODEL else android.os.Build.HARDWARE
+                    metrics.put("processor", soc.ifBlank { android.os.Build.HARDWARE })
                     TranscriptStore.saveResult(
                         ctx, transcriptId, outcome, formatted, req.title,
                         if (req.source == "LINK") req.url else null, metrics

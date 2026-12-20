@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package pro.netcraze.stenograf
 
 import android.content.Context
@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -45,23 +46,32 @@ fun LinkDialog(
     var probing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf<LinkInfo?>(null) }
+    var probeFailed by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf("TRANSCRIBE") }
     var videoIdx by remember { mutableIntStateOf(0) }
     var audioIdx by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val appCtx = ctx.applicationContext
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp - 32.dp).coerceAtLeast(240.dp)
 
     val probe: () -> Unit = {
         val clean = url.trim()
         if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+            probeFailed = false
             error = "Вставьте ссылку, начинающуюся с http:// или https://"
         } else {
-            probing = true; error = null; info = null
+            probing = true; error = null; info = null; probeFailed = false
             scope.launch {
                 val result = withContext(Dispatchers.IO) { runCatching { YtDlpManager.probe(appCtx, clean) } }
                 probing = false
-                result.onSuccess { info = it; videoIdx = 0; audioIdx = 0; if (it.video.isEmpty()) action = if (action == "SAVE_VIDEO") "TRANSCRIBE" else action }
-                    .onFailure { error = it.message ?: "Не удалось проверить ссылку" }
+                result.onSuccess {
+                    probeFailed = false
+                    info = it; videoIdx = 0; audioIdx = 0
+                    if (it.video.isEmpty()) action = if (action == "SAVE_VIDEO") "TRANSCRIBE" else action
+                }.onFailure {
+                    probeFailed = true
+                    error = it.message ?: "Не удалось проверить ссылку"
+                }
             }
         }
     }
@@ -74,7 +84,7 @@ fun LinkDialog(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 3.dp,
-            modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = 680.dp),
+            modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = maxDialogHeight),
         ) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -84,7 +94,12 @@ fun LinkDialog(
                 Text("Одно видео: YouTube, VK и другие сайты, которые поддерживает yt-dlp. Плейлисты не обрабатываются.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
-                    value = url, onValueChange = { url = it },
+                    value = url,
+                    onValueChange = {
+                        url = it
+                        info = null; error = null; probeFailed = false
+                        action = "TRANSCRIBE"; videoIdx = 0; audioIdx = 0
+                    },
                     modifier = Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text("Ссылка") }, placeholder = { Text("https://…") },
                     shape = RoundedCornerShape(12.dp), enabled = !probing,
@@ -98,7 +113,7 @@ fun LinkDialog(
                     }
                 } else if (info == null) {
                     Button(onClick = probe, enabled = url.isNotBlank(), modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
-                        Text(if (error == null) "Проверить ссылку" else "Повторить")
+                        Text(if (probeFailed) "Повторить" else "Проверить ссылку")
                     }
                 }
                 if (error != null) {
@@ -127,7 +142,7 @@ fun LinkDialog(
                     Spacer(Modifier.height(12.dp))
                     Text("Что сделать", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(selected = action == "TRANSCRIBE", onClick = { action = "TRANSCRIBE" }, label = { Text("Расшифровать") })
                         FilterChip(selected = action == "SAVE_VIDEO", onClick = { if (link.video.isNotEmpty()) action = "SAVE_VIDEO" }, enabled = link.video.isNotEmpty(), label = { Text("Видео") })
                         FilterChip(selected = action == "SAVE_AUDIO", onClick = { action = "SAVE_AUDIO" }, label = { Text("Аудио") })
@@ -275,6 +290,7 @@ fun TranscriptScreen(
     }
     val llmInstalled = remember(dataVersion) { LlmModel.isInstalled(ctx) }
     val t = transcript
+    val maxDialogHeight = (LocalConfiguration.current.screenHeightDp.dp - 32.dp).coerceAtLeast(240.dp)
     val activeHere = job != null && job.transcriptId == transcriptId
     val formatting = activeHere && job?.kind == "format" && job.status == "running"
     val formatFailed = activeHere && job?.kind == "format" && job.status == "error"
@@ -286,10 +302,20 @@ fun TranscriptScreen(
     val showProcessed = hasAi || formatting
     val processedText = if (formatting && liveText.isNotBlank()) liveText else t?.aiText.orEmpty()
     val originalText = t?.let { Exporter.displayOriginal(it) }.orEmpty()
+    val copyAvailable = if (tab == 1 || !showProcessed) originalText.isNotBlank() else processedText.isNotBlank()
+    val showStaticStatus = t != null && when (t.status) {
+        "error", "cancelled" -> true
+        "queued", "processing" -> !asrActive
+        else -> false
+    }
 
     fun copyVisible() {
-        val cur = t ?: return
-        val text = if (tab == 1 || !showProcessed) originalText else processedText.ifBlank { originalText }
+        if (t == null) return
+        val text = if (tab == 1 || !showProcessed) originalText else processedText
+        if (text.isBlank()) {
+            toast(ctx, if (formatting && tab == 0) "Черновик ещё не готов" else "Текст пока пуст")
+            return
+        }
         clipboard.setText(AnnotatedString(text))
         toast(ctx, "Текст скопирован")
     }
@@ -304,7 +330,8 @@ fun TranscriptScreen(
 
     fun shareDefault() {
         val cur = t ?: return
-        shareContent(Exporter.build(cur, ExportKind.TEXT_MD))
+        val kind = if (showProcessed && tab == 1) ExportKind.ORIGINAL_MD else ExportKind.TEXT_MD
+        shareContent(Exporter.build(cur, kind))
     }
 
     fun startFormat(restart: Boolean) {
@@ -322,7 +349,7 @@ fun TranscriptScreen(
                 onBack = onBack,
                 actions = {
                     if (t != null) {
-                        IconButton(onClick = { copyVisible() }, enabled = originalText.isNotBlank() || processedText.isNotBlank()) {
+                        IconButton(onClick = { copyVisible() }, enabled = copyAvailable) {
                             Icon(painterResource(R.drawable.ic_copy), "Копировать")
                         }
                         IconButton(onClick = { exportKind = ExportKind.TEXT_MD; showExport = true }, enabled = originalText.isNotBlank()) {
@@ -383,8 +410,8 @@ fun TranscriptScreen(
                         Text(job.message ?: if (isErr) "Модель не смогла оформить текст. Оригинал не изменён." else "Оформление отменено.", style = MaterialTheme.typography.bodyMedium)
                         if (t.aiState == "partial" && t.aiText != null) {
                             Spacer(Modifier.height(6.dp))
-                            if (t.aiTotal > 0) Text("Сохранено фрагментов: ${t.aiDone} из ${t.aiTotal}. Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            else Text("Сохранён черновик оформленного текста. Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (t.aiTotal > 0) Text("Сохранено фрагментов: ${t.aiDone} из ${t.aiTotal}." + if (t.aiRebuilding) " Прежний оформленный текст сохранён." else " Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            else Text("Сохранён черновик оформленного текста." + if (t.aiRebuilding) " Прежний оформленный текст сохранён." else " Оригинал не изменён.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.height(10.dp))
                             if (llmInstalled) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -418,7 +445,7 @@ fun TranscriptScreen(
                     }
                 }
             }
-            if (t.status == "error" || t.status == "cancelled" || t.status == "queued" || t.status == "processing") {
+            if (showStaticStatus) {
                 item {
                     SoftCard {
                         Text(
@@ -429,11 +456,15 @@ fun TranscriptScreen(
                                 else -> "Идёт обработка…"
                             },
                             style = MaterialTheme.typography.titleMedium,
-                            color = if (t.status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            color = if (t.status == "error") MaterialTheme.colorScheme.error else if (t.status == "cancelled") MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
                         )
                         if (!t.error.isNullOrBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text(t.error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (t.status == "cancelled") {
+                            Spacer(Modifier.height(4.dp))
+                            Text("Обработка остановлена. Запись не расшифрована — удалите её и добавьте файл заново.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (t.status == "processing" && !asrActive) {
                             Spacer(Modifier.height(4.dp))
@@ -447,10 +478,14 @@ fun TranscriptScreen(
                     if (t.aiState == "partial" && hasAi) {
                         SoftCard {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                StatusPill("Оформлено частично" + if (t.aiTotal > 0) " · ${t.aiDone} из ${t.aiTotal}" else "", Terracotta)
+                                StatusPill("Оформлено частично" + if (t.aiTotal > 0) " · ${t.aiDone} из ${t.aiTotal}" else "", MaterialTheme.colorScheme.primary)
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text("Готовые фрагменты сохранены. Можно продолжить с места остановки или начать заново — оригинал не изменится.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                if (t.aiRebuilding) "Показан прежний оформленный текст. Новая версия собрана на ${t.aiDone} из ${t.aiTotal} фрагментов — её можно продолжить или начать заново. Оригинал не изменится."
+                                else "Готовые фрагменты сохранены. Можно продолжить с места остановки или начать заново — оригинал не изменится.",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             Spacer(Modifier.height(10.dp))
                             if (llmInstalled) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -472,10 +507,10 @@ fun TranscriptScreen(
                     } else if (t.aiState == "done" && hasAi) {
                         SoftCard {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                StatusPill("Оформлено · Gemma 4 E2B", Terracotta)
+                                StatusPill("Оформлено · Gemma 4 E2B", MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.weight(1f))
                                 TextButton(
-                                    onClick = { if (llmInstalled) startFormat(true) else onOpenSettings() },
+                                    onClick = { if (llmInstalled) confirmRestart = true else onOpenSettings() },
                                     enabled = !Processor.busy || !llmInstalled,
                                 ) { Text(if (llmInstalled) "Оформить заново" else "Установить Gemma") }
                             }
@@ -545,6 +580,7 @@ fun TranscriptScreen(
                                     Text(
                                         when {
                                             formatting -> "Обработанный · идёт"
+                                            t.aiRebuilding -> "Обработанный · пересборка"
                                             t.aiState == "partial" -> "Обработанный · частично"
                                             else -> "Обработанный"
                                         },
@@ -560,6 +596,7 @@ fun TranscriptScreen(
                             Text(
                                 when {
                                     formatting -> "Черновик обновляется по мере генерации. Оригинал не изменяется; готовые фрагменты сохраняются."
+                                    t.aiRebuilding -> "Показан прежний оформленный текст. Он заменится новым после завершения пересборки; оригинал не изменён."
                                     t.aiState == "partial" -> "Сохранена часть оформленного текста. Продолжить можно кнопкой сверху. Оригинал не изменён."
                                     else -> "Оригинал GigaAM сохранён без изменений во вкладке «Оригинал». Модель исправляет распознавание и оформляет текст, сохраняя смысл."
                                 },
@@ -594,7 +631,7 @@ fun TranscriptScreen(
                 } else {
                     item {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusPill("Оригинал · GigaAM-v4", Muted)
+                            StatusPill("Оригинал · GigaAM-v4", MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     item {
@@ -609,20 +646,20 @@ fun TranscriptScreen(
 
     if (showTimecodes && t != null && t.segments.isNotEmpty()) {
         Dialog(onDismissRequest = { showTimecodes = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = 700.dp)) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = maxDialogHeight)) {
                 Column(Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Таймкоды · ${t.segments.size}", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                         IconButton(onClick = { showTimecodes = false }) { Icon(painterResource(R.drawable.ic_close), "Закрыть") }
                     }
                     Spacer(Modifier.height(8.dp))
-                    LazyColumn(Modifier.heightIn(max = 560.dp)) {
+                    LazyColumn(Modifier.heightIn(max = (maxDialogHeight - 88.dp).coerceAtLeast(160.dp))) {
                         items(t.segments) { seg ->
                             Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                                 Text(
                                     "${Storage.formatDuration(seg.startMs)} – ${Storage.formatDuration(seg.endMs)}",
-                                    fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.width(98.dp).padding(top = 2.dp),
+                                    fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.width(116.dp).padding(top = 2.dp),
                                 )
                                 SelectionContainer(Modifier.weight(1f)) {
                                     Text(seg.text, style = MaterialTheme.typography.bodyMedium, lineHeight = 20.sp)
@@ -639,7 +676,12 @@ fun TranscriptScreen(
         AlertDialog(
             onDismissRequest = { confirmRestart = false },
             title = { Text("Начать оформление заново?") },
-            text = { Text("Сохранённые фрагменты оформленного текста будут удалены и сгенерированы заново. Оригинал расшифровки не изменится.") },
+            text = {
+                Text(
+                    if (t.aiState == "done" && !t.aiRebuilding) "Оформленный текст будет сгенерирован заново и заменён только после успешного завершения. Оригинал расшифровки не изменится."
+                    else "Сохранённые фрагменты оформленного текста будут удалены и сгенерированы заново. Оригинал расшифровки не изменится."
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { confirmRestart = false; startFormat(true) }) { Text("Начать заново", color = MaterialTheme.colorScheme.error) }
             },
@@ -665,7 +707,8 @@ fun TranscriptScreen(
                             ExportKind.TEXT_MD, ExportKind.TEXT_TXT -> when {
                                 t.aiState == "partial" -> "Обработанный текст, сохранено ${t.aiDone} из ${t.aiTotal} фрагментов"
                                 t.aiState == "done" && hasProcessed -> if (kind == ExportKind.TEXT_TXT) "Обработанный текст без Markdown-разметки" else "Обработанный текст с заголовками и списками"
-                                else -> if (kind == ExportKind.TEXT_TXT) "Текст GigaAM с абзацами по паузам" else "Текст GigaAM с абзацами по паузам"
+                                kind == ExportKind.TEXT_TXT -> "Текст GigaAM с абзацами по паузам, без разметки"
+                                else -> "Текст GigaAM с абзацами по паузам и заголовком"
                             }
                             ExportKind.ORIGINAL_MD, ExportKind.ORIGINAL_TXT -> "Оригинал GigaAM с абзацами по паузам, без обработки"
                             else -> ""
@@ -758,7 +801,7 @@ private fun metricRows(t: Transcript): List<Pair<String, String>> {
     if (m.has("segmentation")) add("Нарезка", when (m.optString("segmentation")) { "WINDOWS_22S" -> "22 с · перекрытие 4 слова"; "VAD" -> "GigaAM VAD · до 30 с"; else -> m.optString("segmentation") })
     num("speedX")?.let { add("Скорость", "${"%.2f".format(it)}× реального времени") }
     num("rtf")?.let { add("RTF", "%.3f".format(it)) }
-    num("durationMs")?.let { add("Длительность аудио", ms(it.toLong())) }
+    num("durationMs")?.let { add("Длительность аудио", Storage.formatDuration(it.toLong())) }
     num("asrMs")?.let { add("Время распознавания", ms(it.toLong())) }
     num("speechMs")?.let { if (m.optString("segmentation") == "VAD" && it > 0) add("Речь по VAD", ms(it.toLong())) }
     num("vadMs")?.let { if (it > 0) add("Время VAD", ms(it.toLong())) }
