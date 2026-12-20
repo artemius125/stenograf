@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+﻿@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 package pro.netcraze.stenograf
 
 import android.content.Context
@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -136,6 +137,7 @@ fun StenografApp(activity: MainActivity) {
         withContext(Dispatchers.IO) {
             if (!Processor.busy) {
                 runCatching { TranscriptStore.reconcile(ctx) }
+                runCatching { Storage.cleanupOrphans(ctx) }
                 runCatching { Storage.deleteRecursively(Storage.workDir(ctx)) }
                 runCatching {
                     val now = System.currentTimeMillis()
@@ -155,9 +157,8 @@ fun StenografApp(activity: MainActivity) {
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            Processor.submitFile(ctx, uri)
-            screen = "home"
+            if (!reconciled) { toast(ctx, "Подготовка… повторите через секунду") }
+            else { Processor.submitFile(ctx, uri); screen = "home" }
         }
     }
 
@@ -211,13 +212,16 @@ fun StenografApp(activity: MainActivity) {
     when (screen) {
         "transcript" -> {
             val id = selectedId
-            if (id == null) { screen = "list" }
-            else TranscriptScreen(
-                activity = activity, transcriptId = id, dataVersion = dataVersion, job = job,
-                onBack = { selectedId = null; screen = "list" },
-                onDeleted = { selectedId = null; screen = "list"; Processor.bump() },
-                onOpenSettings = { selectedId = null; screen = "settings" },
-            )
+            if (id == null) {
+                LaunchedEffect(Unit) { screen = "list" }
+            } else key(id) {
+                TranscriptScreen(
+                    activity = activity, transcriptId = id, dataVersion = dataVersion, job = job,
+                    onBack = { selectedId = null; screen = "list" },
+                    onDeleted = { selectedId = null; screen = "list"; Processor.bump() },
+                    onOpenSettings = { selectedId = null; screen = "settings" },
+                )
+            }
         }
         "logs" -> LogsScreen(onBack = { screen = "settings" })
         "licenses" -> LicensesScreen(onBack = { screen = "settings" })
@@ -243,7 +247,7 @@ fun StenografApp(activity: MainActivity) {
                 Box(Modifier.fillMaxSize().padding(padding)) {
                     when (screen) {
                         "home" -> HomeScreen(
-                            ctx = ctx, summaries = summaries, job = job,
+                            ctx = ctx, summaries = summaries, job = job, ready = reconciled,
                             onPickFile = { filePicker.launch(arrayOf("*/*")) },
                             onOpenLink = { linkInitial = null; linkAutoProbe = false; showLink = true },
                             onOpen = { id -> selectedId = id; screen = "transcript" },
@@ -278,11 +282,12 @@ fun StenografApp(activity: MainActivity) {
 
 @Composable
 fun HomeScreen(
-    ctx: Context, summaries: List<TranscriptSummary>, job: JobState?,
+    ctx: Context, summaries: List<TranscriptSummary>, job: JobState?, ready: Boolean,
     onPickFile: () -> Unit, onOpenLink: () -> Unit, onOpen: (String) -> Unit,
     onAll: () -> Unit, onCancel: () -> Unit, onDismissJob: () -> Unit, onRetryFile: () -> Unit,
 ) {
-    val busy = Processor.busy
+    val busy = Processor.busy || job?.status == "running" || !ready
+    val dataVersion by Processor.dataVersion.collectAsState()
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
@@ -360,7 +365,7 @@ fun HomeScreen(
             }
         }
         items(summaries.take(4), key = { it.id }) { item ->
-            TranscriptCard(ctx, item, dataVersion = Processor.dataVersion.collectAsState().value, onClick = { onOpen(item.id) })
+            TranscriptCard(ctx, item, dataVersion, onClick = { onOpen(item.id) })
         }
     }
 }
@@ -516,9 +521,9 @@ fun HistoryScreen(
 }
 
 data class StorageStats(
-    val transcripts: Long, val temp: Long, val logs: Long, val asr: Long, val vad: Long, val llm: Long,
+    val transcripts: Long, val temp: Long, val logs: Long, val asr: Long, val vad: Long, val llm: Long, val runtime: Long,
 ) {
-    val total: Long get() = transcripts + temp + logs + asr + vad + llm
+    val total: Long get() = transcripts + temp + logs + asr + vad + llm + runtime
 }
 
 object StorageInspector {
@@ -527,11 +532,14 @@ object StorageInspector {
         val vad = Storage.dirSize(Storage.vadDir(ctx))
         val llm = Storage.dirSize(Storage.llmDir(ctx))
         val asr = (models - vad - llm).coerceAtLeast(0)
+        val db = Storage.dbFile(ctx)
+        val dbBytes = Storage.dirSize(db) + Storage.dirSize(File(db.parentFile, "transcripts.db-wal")) + Storage.dirSize(File(db.parentFile, "transcripts.db-shm")) + Storage.dirSize(File(db.parentFile, "transcripts.db-journal"))
         return StorageStats(
-            transcripts = Storage.dirSize(Storage.transcriptsDir(ctx)) + Storage.dirSize(Storage.dbFile(ctx)) + Storage.dirSize(File(ctx.filesDir, "transcripts.db-wal")) + Storage.dirSize(File(ctx.filesDir, "transcripts.db-shm")),
+            transcripts = Storage.dirSize(Storage.transcriptsDir(ctx)) + dbBytes,
             temp = Storage.dirSize(Storage.workDir(ctx)) + Storage.dirSize(Storage.shareDir(ctx)) + Storage.dirSize(File(ctx.cacheDir, "llm")),
             logs = AppLog.size(ctx),
             asr = asr, vad = vad, llm = llm,
+            runtime = Storage.dirSize(File(ctx.filesDir, "chaquopy")) + Storage.dirSize(File(ctx.cacheDir, "chaquopy")),
         )
     }
 }
@@ -542,29 +550,16 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
     val scope = rememberCoroutineScope()
     val dataVersion by Processor.dataVersion.collectAsState()
     var segmentation by remember { mutableStateOf(AppPrefs.segmentation(ctx)) }
-    var llmInstalled by remember { mutableStateOf(LlmModel.isInstalled(ctx)) }
-    var llmVersion by remember { mutableIntStateOf(0) }
-    var storage by remember { mutableStateOf(StorageInspector.collect(ctx)) }
-    var llmBusy by remember { mutableStateOf<String?>(null) }
-    var llmProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
-    val llmCancel = remember { AtomicBoolean(false) }
+    val llmState by LlmInstaller.state.collectAsState()
+    val llmInstalled = remember(dataVersion, llmState.finishedSerial, llmState.running) { LlmModel.isInstalled(ctx) }
+    var storage by remember { mutableStateOf(StorageStats(0, 0, 0, 0, 0, 0, 0)) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     val importLlm = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            llmBusy = "Импорт модели Gemma 4 E2B"; llmProgress = 0L to LlmModel.EXPECTED_BYTES; llmCancel.set(false)
-            scope.launch {
-                val err = withContext(Dispatchers.IO) {
-                    runCatching { LlmModel.importFromUri(ctx, uri, { p -> scope.launch(Dispatchers.Main) { llmProgress = (p.toLong() * LlmModel.EXPECTED_BYTES / 100) to LlmModel.EXPECTED_BYTES } }, { llmCancel.get() }) }
-                        .exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) "Импорт отменён" else (it.message ?: "Не удалось импортировать модель") }
-                }
-                llmBusy = null; llmProgress = null; llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
-                if (err != null) toast(ctx, err)
-            }
-        }
+        if (uri != null) LlmInstaller.startImport(ctx, uri)
     }
 
-    LaunchedEffect(dataVersion, llmVersion) {
+    LaunchedEffect(dataVersion, llmState.finishedSerial, llmState.running) {
         storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
     }
 
@@ -621,31 +616,25 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
-                    if (llmBusy != null) {
-                        Text(llmBusy!!, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                    if (llmState.running) {
+                        Text(llmState.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.height(6.dp))
-                        val p = llmProgress
-                        if (p != null) {
-                            LinearProgressIndicator(progress = { if (p.second > 0) (p.first.toFloat() / p.second).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
-                            Spacer(Modifier.height(4.dp))
-                            Text("${Storage.formatBytes(p.first)} из ${Storage.formatBytes(p.second)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                        LinearProgressIndicator(progress = { if (llmState.total > 0) (llmState.done.toFloat() / llmState.total).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(4.dp))
+                        Text("${Storage.formatBytes(llmState.done)} из ${Storage.formatBytes(llmState.total)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = { llmCancel.set(true) }, modifier = Modifier.fillMaxWidth()) { Text("Отменить") }
+                        OutlinedButton(onClick = { LlmInstaller.cancel() }, modifier = Modifier.fillMaxWidth()) { Text("Отменить") }
                     } else if (!llmInstalled) {
+                        if (!llmState.error.isNullOrBlank()) {
+                            Text(llmState.error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            Spacer(Modifier.height(6.dp))
+                        }
                         Button(
                             onClick = {
                                 if (Processor.busy) { toast(ctx, "Дождитесь окончания обработки"); return@Button }
-                                llmCancel.set(false); llmBusy = "Скачивание Gemma 4 E2B"; llmProgress = 0L to LlmModel.EXPECTED_BYTES
-                                scope.launch {
-                                    val err = withContext(Dispatchers.IO) {
-                                        runCatching { LlmModel.download(ctx, { done, total -> scope.launch(Dispatchers.Main) { llmProgress = done to total } }, { llmCancel.get() }) }
-                                            .exceptionOrNull()?.let { if (it is java.util.concurrent.CancellationException) "Скачивание отменено" else (it.message ?: "Не удалось скачать модель") }
-                                    }
-                                    llmBusy = null; llmProgress = null; llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
-                                    if (err != null) toast(ctx, err)
-                                }
+                                LlmInstaller.startDownload(ctx)
                             },
+                            enabled = !Processor.busy,
                             modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
                         ) { Icon(painterResource(R.drawable.ic_download), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (storage.llm > 0) "Продолжить скачивание Gemma" else "Скачать модель · 2.48 ГБ") }
                         Spacer(Modifier.height(8.dp))
@@ -654,8 +643,8 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                                 onClick = {
                                     scope.launch {
                                         withContext(Dispatchers.IO) { LlmModel.delete(ctx) }
-                                        llmInstalled = LlmModel.isInstalled(ctx); llmVersion++; storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
-                                        toast(ctx, "Частичная загрузка удалена")
+                                        storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }
+                                        Processor.bump(); toast(ctx, "Частичная загрузка удалена")
                                     }
                                 },
                                 enabled = !Processor.busy, modifier = Modifier.fillMaxWidth(),
@@ -669,7 +658,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                                 scope.launch {
                                     if (Processor.busy) { toast(ctx, "Дождитесь окончания обработки"); return@launch }
                                     withContext(Dispatchers.IO) { LlmModel.delete(ctx) }
-                                    llmInstalled = LlmModel.isInstalled(ctx); llmVersion++; Processor.bump(); toast(ctx, "Модель Gemma удалена")
+                                    Processor.bump(); toast(ctx, "Модель Gemma удалена")
                                 }
                             },
                             enabled = !Processor.busy,
@@ -688,6 +677,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                     StorageRow("GigaAM‑v4", storage.asr)
                     StorageRow("GigaAM VAD", storage.vad)
                     StorageRow("Gemma 4 E2B", storage.llm)
+                    StorageRow("Среда yt-dlp (Python)", storage.runtime)
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     StorageRow("Всего в приложении", storage.total, bold = true)
                     Spacer(Modifier.height(10.dp))
@@ -695,13 +685,14 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
-                                    if (Processor.busy) { toast(ctx, "Идёт обработка — очистка временных файлов недоступна"); return@launch }
+                                    if (Processor.busy || llmState.running) { toast(ctx, "Идёт обработка — очистка временных файлов недоступна"); return@launch }
                                     withContext(Dispatchers.IO) {
                                         Storage.deleteRecursively(Storage.workDir(ctx))
                                         Storage.shareDir(ctx).listFiles()?.forEach { it.delete() }
                                         Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
+                                        Storage.deleteRecursively(File(ctx.cacheDir, "chaquopy"))
                                     }
-                                    storage = StorageInspector.collect(ctx); toast(ctx, "Временные файлы очищены")
+                                    storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }; toast(ctx, "Временные файлы очищены")
                                 }
                             },
                             modifier = Modifier.weight(1f),
@@ -710,7 +701,7 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                             onClick = {
                                 scope.launch {
                                     withContext(Dispatchers.IO) { AppLog.clear(ctx) }
-                                    storage = StorageInspector.collect(ctx); toast(ctx, "Логи очищены")
+                                    storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }; toast(ctx, "Логи очищены")
                                 }
                             },
                             modifier = Modifier.weight(1f),
@@ -721,10 +712,10 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                         Icon(painterResource(R.drawable.ic_log), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Открыть лог приложения")
                     }
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { confirmDeleteAll = true }, enabled = !Processor.busy, modifier = Modifier.fillMaxWidth()) { Text("Удалить все расшифровки") }
+                    OutlinedButton(onClick = { confirmDeleteAll = true }, enabled = !Processor.busy && !llmState.running, modifier = Modifier.fillMaxWidth()) { Text("Удалить все расшифровки") }
                     Spacer(Modifier.height(8.dp))
                     Button(
-                        onClick = { confirmWipe = true }, enabled = !Processor.busy,
+                        onClick = { confirmWipe = true }, enabled = !Processor.busy && !llmState.running,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Удалить все данные") }
@@ -807,8 +798,8 @@ fun SettingsScreen(onBack: (() -> Unit)?, onOpenLogs: () -> Unit, onOpenLicenses
                             Storage.deleteRecursively(Storage.transcriptsDir(ctx))
                             AppLog.event(ctx, "I", "data_wiped", "llmDeleted=$alsoLlm")
                         }
-                        segmentation = AppPrefs.segmentation(ctx); llmInstalled = LlmModel.isInstalled(ctx); llmVersion++
-                        storage = StorageInspector.collect(ctx); onDataChanged(); toast(ctx, "Данные приложения удалены")
+                        segmentation = AppPrefs.segmentation(ctx); LlmInstaller.clearNotice()
+                        storage = withContext(Dispatchers.IO) { StorageInspector.collect(ctx) }; onDataChanged(); toast(ctx, "Данные приложения удалены")
                     }
                 }) { Text("Удалить всё", color = MaterialTheme.colorScheme.error) }
             },
@@ -845,7 +836,7 @@ fun LogsScreen(onBack: () -> Unit) {
         topBar = {
             AppTopBar("Лог приложения", onBack = onBack, actions = {
                 IconButton(onClick = {
-                    val share = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text.ifBlank { "Лог пуст" }) }
+                    val share = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text.take(200_000).ifBlank { "Лог пуст" }) }
                     ctx.startActivity(Intent.createChooser(share, "Отправить лог"))
                 }, enabled = text.isNotBlank()) { Icon(painterResource(R.drawable.ic_share), "Поделиться логом") }
                 IconButton(onClick = {

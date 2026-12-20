@@ -1,4 +1,4 @@
-package pro.netcraze.stenograf
+﻿package pro.netcraze.stenograf
 
 import android.content.Context
 import android.net.Uri
@@ -11,11 +11,18 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 
 object LlmModel {
     const val FILE_NAME = "gemma-4-E2B-it.litertlm"
@@ -111,6 +118,86 @@ object LlmModel {
         val dir = Storage.llmDir(ctx)
         dir.listFiles()?.forEach { it.delete() }
         dir.delete()
+        Storage.deleteRecursively(File(ctx.cacheDir, "llm"))
+    }
+}
+
+data class LlmInstallState(
+    val kind: String? = null,       // download | import
+    val label: String = "",
+    val done: Long = 0,
+    val total: Long = 0,
+    val running: Boolean = false,
+    val error: String? = null,
+    val finishedSerial: Long = 0,
+)
+
+/**
+ * Загрузка/импорт Gemma живут в application-scope координаторе, а не в композиции экрана:
+ * уход из настроек не отменяет и не дублирует загрузку, прогресс виден при возврате.
+ */
+object LlmInstaller {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cancelFlag = AtomicBoolean(false)
+    private val _state = MutableStateFlow(LlmInstallState())
+    val state: StateFlow<LlmInstallState> = _state
+    private val lock = Any()
+    private var serial = 0L
+
+    fun startDownload(ctx: Context) {
+        val app = ctx.applicationContext
+        synchronized(lock) {
+            if (_state.value.running) return
+            cancelFlag.set(false)
+            _state.value = LlmInstallState("download", "Скачивание Gemma 4 E2B", 0, LlmModel.EXPECTED_BYTES, true)
+            scope.launch {
+                val err = runCatching {
+                    LlmModel.download(app, { done, total ->
+                        val cur = _state.value
+                        if (cur.kind == "download" && cur.running) _state.value = cur.copy(done = done, total = total)
+                    }, { cancelFlag.get() })
+                }.exceptionOrNull()?.let { if (it is CancellationException) "Скачивание отменено" else (it.message ?: "Не удалось скачать модель") }
+                val ok = err == null && LlmModel.isInstalled(app)
+                synchronized(lock) {
+                    _state.value = _state.value.copy(
+                        running = false, label = if (ok) "Gemma 4 E2B установлена" else "Скачивание",
+                        error = if (ok) null else err ?: "Модель не установлена", finishedSerial = ++serial,
+                    )
+                }
+                if (ok) { AppLog.event(app, "I", "llm_downloaded"); Processor.bump() }
+            }
+        }
+    }
+
+    fun startImport(ctx: Context, uri: Uri) {
+        val app = ctx.applicationContext
+        synchronized(lock) {
+            if (_state.value.running) return
+            cancelFlag.set(false)
+            _state.value = LlmInstallState("import", "Импорт Gemma 4 E2B", 0, LlmModel.EXPECTED_BYTES, true)
+            scope.launch {
+                val err = runCatching {
+                    LlmModel.importFromUri(app, uri, { p ->
+                        val cur = _state.value
+                        if (cur.kind == "import" && cur.running) _state.value = cur.copy(done = p.toLong() * LlmModel.EXPECTED_BYTES / 100, total = LlmModel.EXPECTED_BYTES)
+                    }, { cancelFlag.get() })
+                }.exceptionOrNull()?.let { if (it is CancellationException) "Импорт отменён" else (it.message ?: "Не удалось импортировать модель") }
+                val ok = err == null && LlmModel.isInstalled(app)
+                synchronized(lock) {
+                    _state.value = _state.value.copy(
+                        running = false, label = if (ok) "Gemma 4 E2B установлена" else "Импорт",
+                        error = if (ok) null else err ?: "Модель не установлена", finishedSerial = ++serial,
+                    )
+                }
+                if (ok) { AppLog.event(app, "I", "llm_imported"); Processor.bump() }
+            }
+        }
+    }
+
+    fun cancel() { cancelFlag.set(true) }
+
+    fun clearNotice() {
+        synchronized(lock) { if (!_state.value.running) _state.value = LlmInstallState() }
     }
 }
 
@@ -244,7 +331,7 @@ object LlmFormatter {
             backend = Backend.CPU(llmThreads, llmThreads),
             cacheDir = File(ctx.cacheDir, "llm").apply { mkdirs() }.absolutePath,
         )
-        val engine = Engine(config)
+        var engine: Engine? = null
         var outputs = ArrayList<String>()
         var totalChars = 0
         var totalTokensApprox = 0
@@ -252,7 +339,11 @@ object LlmFormatter {
         var maxTokPerSec = 0.0
         val perChunk = org.json.JSONArray()
         try {
-            engine.initialize()
+            if (cancelled()) throw CancellationException("Отменено")
+            val created = Engine(config)
+            engine = created
+            created.initialize()
+            if (cancelled()) throw CancellationException("Отменено")
             val loadMs = android.os.SystemClock.elapsedRealtime() - engineBegan
             AppLog.event(ctx, "I", "llm_loaded", "loadMs=$loadMs chunks=${chunks.size}")
             for ((index, chunk) in chunks.withIndex()) {
@@ -262,7 +353,7 @@ object LlmFormatter {
                 val out = StringBuilder()
                 val progressEvery = 12
                 var lastEmit = 0L
-                val conversation = engine.createConversation(
+                val conversation = created.createConversation(
                     ConversationConfig(
                         systemInstruction = Contents.of(SYSTEM_PROMPT),
                         samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.15, seed = 42),
@@ -318,7 +409,7 @@ object LlmFormatter {
                 onProgress(LlmProgress("Готово ${index + 1}/${chunks.size}", index + 1, chunks.size, totalChars, android.os.SystemClock.elapsedRealtime() - began, tps, totalTokensApprox, "Фрагмент ${chunkMs} мс, ${"%.1f".format(tps)} ток/с (оценка)"))
             }
         } finally {
-            runCatching { engine.close() }
+            runCatching { engine?.close() }
         }
         val elapsed = android.os.SystemClock.elapsedRealtime() - began
         val combined = outputs.joinToString("\n\n").trim()

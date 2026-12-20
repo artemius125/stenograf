@@ -19,6 +19,7 @@ class ProcessingService : Service() {
     private val queued = java.util.concurrent.atomic.AtomicInteger(0)
     private var activeJobId: String? = null
     private var lastNotifyAt = 0L
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
 
     companion object {
         const val ACTION_START = "pro.netcraze.stenograf.START"
@@ -72,12 +73,11 @@ class ProcessingService : Service() {
             .setAutoCancel(!running)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-        if (progressPercent != null) {
-            builder.setProgress(100, progressPercent.coerceIn(0, 100), false)
-        } else {
-            builder.setProgress(0, 0, true)
+        if (running) {
+            if (progressPercent != null) builder.setProgress(100, progressPercent.coerceIn(0, 100), false)
+            else builder.setProgress(0, 0, true)
+            builder.addAction(0, "Отменить", cancelIntent(this))
         }
-        if (running) builder.addAction(0, "Отменить", cancelIntent(this))
         return builder.build()
     }
 
@@ -100,8 +100,16 @@ class ProcessingService : Service() {
         if (intent?.action != ACTION_START) {
             stopSelf(); return START_NOT_STICKY
         }
+        val initial = notification("Подготовка", null, "", true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, initial)
+        }
+        val jobId = intent.getStringExtra("jobId")
+        if (jobId == null) { stopSelf(); return START_NOT_STICKY }
         val req = JobRequest(
-            jobId = intent.getStringExtra("jobId") ?: run { stopSelf(); return START_NOT_STICKY },
+            jobId = jobId,
             kind = intent.getStringExtra("kind") ?: "asr",
             source = intent.getStringExtra("source") ?: "FILE",
             action = intent.getStringExtra("action") ?: "TRANSCRIBE",
@@ -114,12 +122,11 @@ class ProcessingService : Service() {
             transcriptId = intent.getStringExtra("transcriptId"),
         )
         val app = applicationContext
-        val initial = notification("Подготовка", null, "", true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, initial)
+        if (wakeLock == null) {
+            wakeLock = (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Stenograf:job")
         }
+        runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire(7 * 60 * 60 * 1000L) }
         queued.incrementAndGet()
         Processor.queuedJobs = queued.get()
         executor.execute {
@@ -131,6 +138,7 @@ class ProcessingService : Service() {
                 val left = queued.decrementAndGet()
                 Processor.queuedJobs = left
                 if (left <= 0) {
+                    Processor.onQueueDrained()
                     val last = Processor.state.value
                     if (last != null) runCatching {
                         getSystemService(NotificationManager::class.java).notify(
@@ -139,6 +147,7 @@ class ProcessingService : Service() {
                         )
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_DETACH) else stopForeground(false)
+                    runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
                     stopSelf()
                 }
             }
@@ -146,7 +155,14 @@ class ProcessingService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Processor.requestCancel()
+        super.onTimeout(startId, fgsType)
+    }
+
     override fun onDestroy() {
+        if (Processor.busy) Processor.requestCancel()
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         executor.shutdown()
         super.onDestroy()
     }

@@ -1,4 +1,4 @@
-package pro.netcraze.stenograf.engine
+﻿package pro.netcraze.stenograf.engine
 
 import java.io.File
 import java.io.RandomAccessFile
@@ -7,11 +7,12 @@ import kotlin.math.ceil
 /** Потоковый доступ к временному PCM 16 кГц моно signed 16-bit little-endian. */
 class PcmFile(val file: File) : AutoCloseable {
     val totalSamples: Long
-    private val raf = RandomAccessFile(file, "r")
+    private val raf: RandomAccessFile
 
     init {
         require(file.isFile) { "Нет PCM-файла: ${file.name}" }
         totalSamples = file.length() / 2
+        raf = RandomAccessFile(file, "r")
     }
 
     val durationMs: Long get() = totalSamples * 1000L / Mel.SR

@@ -93,7 +93,7 @@ object CpuTuning {
         }
         try {
         for ((index,n) in candidates.withIndex()) {
-            check(!cancelled()) { "Загрузка отменена" }
+            if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
             status("Проверяем процессор · вариант ${index+1}/${candidates.size}")
             val r = Recognizer(path,vocab,n,noOpt = true)
             val budgetStarted = SystemClock.elapsedRealtime()
@@ -109,7 +109,7 @@ object CpuTuning {
                 val times = ArrayList<Long>(); val cpu = ArrayList<Long>()
                 repeat(2) {
                     if(times.isNotEmpty() && SystemClock.elapsedRealtime()-budgetStarted >= BUDGET_MS) return@repeat
-                    check(!cancelled()) { "Загрузка отменена" }
+                    if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
                     val start = SystemClock.elapsedRealtimeNanos(); val c = android.os.Process.getElapsedCpuTime()
                     r.labels(features,frames,options)
                     times.add((SystemClock.elapsedRealtimeNanos()-start)/1_000_000)
@@ -128,7 +128,7 @@ object CpuTuning {
             } finally { r.close() }
         }
         } finally { watchdog.shutdownNow() }
-        check(!cancelled()) { "Загрузка отменена" }
+        if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
         checkConditions()
         // Within 5% of the fastest wall time, prefer less CPU work/battery use.
         // Each candidate gets its own inference deadline; opening the model is excluded.

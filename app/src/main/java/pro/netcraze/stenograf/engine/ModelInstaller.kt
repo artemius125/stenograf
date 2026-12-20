@@ -129,10 +129,11 @@ object ModelInstaller {
         return true
     }
 
-    @Synchronized fun install(ctx: Context, onProgress: (Float) -> Unit) {
+    @Synchronized fun install(ctx: Context, onProgress: (Float) -> Unit, cancelled: () -> Boolean = { false }) {
         val root = File(ctx.filesDir, "models").apply { check(mkdirs() || isDirectory) }
         RandomAccessFile(File(ctx.filesDir, "model-install.lock"), "rw").use { lockFile ->
             lockFile.channel.lock().use {
+                if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
                 if (verifyInstalled(ctx)) {
                     pruneVerifiedModels(root, directory(ctx))
                     onProgress(1f)
@@ -140,7 +141,8 @@ object ModelInstaller {
                 }
                 val info = identity(ctx)
                 val destination = directory(ctx)
-                root.listFiles()?.filter { it.name.startsWith(".stage-") }?.forEach { it.deleteRecursively() }
+                root.listFiles()?.filter { it.name.startsWith(".stage-") || it.name.startsWith(".invalid-") }?.forEach { it.deleteRecursively() }
+                if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
                 val stage = File(root, ".stage-${UUID.randomUUID()}")
                 check(stage.mkdir()) { "Не удалось создать каталог установки" }
                 var quarantined: File? = null
@@ -163,6 +165,7 @@ object ModelInstaller {
                             FileOutputStream(weights).use { file ->
                                 val output = file.buffered(1 shl 20)
                                 val sha = WeightsPack.unpack(input, header, output) {
+                                    if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
                                     onProgress((it.toFloat() / header.originalSize).coerceIn(0f, 0.99f))
                                 }
                                 output.flush(); file.fd.sync(); sha
@@ -175,6 +178,7 @@ object ModelInstaller {
                         FileOutputStream(out).use { file -> ctx.assets.open(name).use { it.copyTo(file) }; file.fd.sync() }
                         check(hash(out) == sha) { "Повреждён файл $name" }
                     }
+                    if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
                     FileOutputStream(File(stage, "verified")).use { it.write(info.id.toByteArray()); it.fd.sync() }
                     if (destination.exists()) {
                         quarantined = File(root, ".invalid-${UUID.randomUUID()}")

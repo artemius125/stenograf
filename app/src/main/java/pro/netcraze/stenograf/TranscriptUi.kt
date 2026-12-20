@@ -49,6 +49,7 @@ fun LinkDialog(
     var videoIdx by remember { mutableIntStateOf(0) }
     var audioIdx by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    val appCtx = ctx.applicationContext
 
     val probe: () -> Unit = {
         val clean = url.trim()
@@ -57,7 +58,7 @@ fun LinkDialog(
         } else {
             probing = true; error = null; info = null
             scope.launch {
-                val result = withContext(Dispatchers.IO) { runCatching { YtDlpManager.probe(ctx, clean) } }
+                val result = withContext(Dispatchers.IO) { runCatching { YtDlpManager.probe(appCtx, clean) } }
                 probing = false
                 result.onSuccess { info = it; videoIdx = 0; audioIdx = 0; if (it.video.isEmpty()) action = if (action == "SAVE_VIDEO") "TRANSCRIBE" else action }
                     .onFailure { error = it.message ?: "Не удалось проверить ссылку" }
@@ -68,7 +69,7 @@ fun LinkDialog(
         if (autoProbe && !initialUrl.isNullOrBlank()) { url = initialUrl; probe() }
     }
 
-    Dialog(onDismissRequest = { if (!probing) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -78,7 +79,7 @@ fun LinkDialog(
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Ссылка на видео", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    IconButton(onClick = onDismiss, enabled = !probing) { Icon(painterResource(R.drawable.ic_close), "Закрыть") }
+                    IconButton(onClick = onDismiss) { Icon(painterResource(R.drawable.ic_close), "Закрыть") }
                 }
                 Text("Одно видео: YouTube, VK и другие сайты, которые поддерживает yt-dlp. Плейлисты не обрабатываются.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
@@ -283,10 +284,17 @@ fun TranscriptScreen(
         toast(ctx, "Текст скопирован")
     }
 
+    fun shareContent(content: ExportContent) {
+        scope.launch {
+            val intent = withContext(Dispatchers.IO) { runCatching { Exporter.shareIntent(ctx.applicationContext, content) }.getOrNull() }
+            if (intent == null) toast(ctx, "Не удалось подготовить файл")
+            else runCatching { ctx.startActivity(Intent.createChooser(intent, "Поделиться")) }.onFailure { toast(ctx, "Нет приложения для отправки") }
+        }
+    }
+
     fun shareDefault() {
         val cur = t ?: return
-        val intent = Exporter.shareIntent(ctx, Exporter.build(cur, ExportKind.TEXT_MD))
-        ctx.startActivity(Intent.createChooser(intent, "Поделиться расшифровкой"))
+        shareContent(Exporter.build(cur, ExportKind.TEXT_MD))
     }
 
     Scaffold(
@@ -300,7 +308,7 @@ fun TranscriptScreen(
                     if (t != null) {
                         IconButton(onClick = { titleDraft = t.title; showEditTitle = true }) { Icon(painterResource(R.drawable.ic_edit), "Переименовать") }
                         IconButton(onClick = { shareDefault() }) { Icon(painterResource(R.drawable.ic_share), "Поделиться") }
-                        IconButton(onClick = { showDelete = true }) { Icon(painterResource(R.drawable.ic_delete), "Удалить") }
+                        IconButton(onClick = { showDelete = true }, enabled = !(activeHere && job?.status == "running")) { Icon(painterResource(R.drawable.ic_delete), "Удалить") }
                     }
                 },
             )
@@ -528,7 +536,7 @@ fun TranscriptScreen(
                 Row {
                     TextButton(onClick = {
                         showExport = false
-                        ctx.startActivity(Intent.createChooser(Exporter.shareIntent(ctx, Exporter.build(t, exportKind)), "Поделиться"))
+                        shareContent(Exporter.build(t, exportKind))
                     }) { Text("Поделиться") }
                     TextButton(onClick = { showExport = false }) { Text("Отмена") }
                 }

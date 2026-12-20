@@ -166,7 +166,7 @@ class Recognizer(
     }
 
     @Synchronized
-    fun close() { closed = true; session.close() }
+    fun close() { if (closed) return; closed = true; session.close() }
 
     companion object {
         /** Имя внешних весов, которое ORT пишет рядом с оптимизированным графом. */

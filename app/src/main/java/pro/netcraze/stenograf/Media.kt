@@ -41,35 +41,35 @@ object AudioExtractor {
         )
         val latch = CountDownLatch(1)
         val sessionRef = java.util.concurrent.atomic.AtomicReference<FFmpegSession?>(null)
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         var returnCode: ReturnCode? = null
-        sessionRef.set(FFmpegKit.executeWithArgumentsAsync(args, { done ->
-            returnCode = done.returnCode
-            latch.countDown()
-        }))
-        while (!latch.await(200, TimeUnit.MILLISECONDS)) {
-            if (cancelled()) {
-                val active = sessionRef.get()
-                runCatching { active?.cancel() }
-                runCatching { FFmpegKit.cancel(active?.sessionId ?: 0) }
-                latch.await(5, TimeUnit.SECONDS)
-                runCatching { outFile.delete() }
-                runCatching { FFmpegKitConfig.clearSessions() }
-                throw CancellationException("Отменено")
-            }
-        }
-        val s = sessionRef.get()
         try {
-            if (cancelled() || ReturnCode.isCancel(returnCode)) {
-                outFile.delete()
-                throw CancellationException("Отменено")
+            sessionRef.set(FFmpegKit.executeWithArgumentsAsync(args, { done ->
+                returnCode = done.returnCode
+                finished.set(true)
+                latch.countDown()
+            }))
+            while (!latch.await(200, TimeUnit.MILLISECONDS)) {
+                if (cancelled()) {
+                    val active = sessionRef.get()
+                    runCatching { active?.cancel() }
+                    runCatching { FFmpegKit.cancel(active?.sessionId ?: 0) }
+                    latch.await(10, TimeUnit.SECONDS)
+                    throw CancellationException("Отменено")
+                }
             }
+            val s = sessionRef.get()
+            if (cancelled() || ReturnCode.isCancel(returnCode)) throw CancellationException("Отменено")
             if (!ReturnCode.isSuccess(returnCode) || !outFile.isFile || outFile.length() < 2) {
                 val raw = runCatching { s?.output.orEmpty() }.getOrElse { "" }
-                android.util.Log.w("StenografMedia", "ffmpeg: ${raw.replace(Regex("/[^\\s:]+"), "[path]").take(300)}")
+                if (BuildConfig.DEBUG) android.util.Log.w("StenografMedia", "ffmpeg: ${raw.replace(Regex("/[^\\s:]+"), "[path]").take(200)}")
                 throw MediaException(humanError(raw))
             }
             return Extracted(outFile.length(), android.os.SystemClock.elapsedRealtime() - began)
         } finally {
+            val session = sessionRef.get()
+            if (session != null && !finished.get()) runCatching { session.cancel() }
+            if (cancelled() || ReturnCode.isCancel(returnCode)) runCatching { outFile.delete() }
             runCatching { FFmpegKitConfig.clearSessions() }
         }
     }

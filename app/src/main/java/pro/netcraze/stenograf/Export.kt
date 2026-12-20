@@ -50,15 +50,17 @@ object Exporter {
     /** Кладёт файл в cache/share и возвращает FileProvider-URI для системного «Поделиться». */
     fun shareIntent(ctx: Context, content: ExportContent): Intent {
         val dir = Storage.shareDir(ctx).apply { mkdirs() }
-        // Не даём временным файлам копиться: держим только последние.
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
-        val file = File(dir, content.fileName)
+        val safe = content.fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val file = File(dir, safe)
+        // Пишем новый файл, затем оставляем только три последних (включая текущий),
+        // не удаляя только что созданный файл, который ещё может читать получатель.
         file.writeText(content.text, Charsets.UTF_8)
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.filter { it != file }?.forEach { it.delete() }
         val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
         return Intent(Intent.ACTION_SEND).apply {
             type = content.mime
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, content.fileName)
+            putExtra(Intent.EXTRA_SUBJECT, safe)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

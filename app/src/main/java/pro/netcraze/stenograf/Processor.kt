@@ -55,17 +55,59 @@ data class JobRequest(
 object Processor {
     val state = MutableStateFlow<JobState?>(null)
     val dataVersion = MutableStateFlow(0L)
-    private val cancelFlag = AtomicBoolean(false)
+    private val cancelRequests = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+    @Volatile private var currentJobId: String? = null
+    @Volatile private var lastSubmittedJobId: String? = null
     @Volatile var busy: Boolean = false
         private set
     @Volatile var queuedJobs: Int = 0
 
-    fun requestCancel() { cancelFlag.set(true) }
+    /** Отмена конкретной задачи (по умолчанию — активной/последней отправленной). */
+    fun requestCancel(jobId: String? = null) {
+        val target = jobId ?: currentJobId ?: lastSubmittedJobId ?: return
+        cancelRequests.computeIfAbsent(target) { AtomicBoolean(false) }.set(true)
+    }
 
     fun bump() { dataVersion.value = System.currentTimeMillis() }
 
     fun dismissState() {
         if (!busy && state.value?.status != "running") state.value = null
+    }
+
+    /** Очередь службы опустела: снимаем busy и публикуем итоговое состояние. */
+    fun onQueueDrained() {
+        busy = false
+        queuedJobs = 0
+        bump()
+    }
+
+    private fun enqueue(req: JobRequest) {
+        busy = true
+        queuedJobs++
+        lastSubmittedJobId = req.jobId
+        if (state.value?.status != "running") {
+            state.value = JobState(
+                jobId = req.jobId, title = req.title, kind = req.kind,
+                stage = "В очереди", progress = null, status = "running",
+                transcriptId = req.transcriptId ?: req.jobId,
+            )
+        }
+    }
+
+    private fun launch(ctx: Context, req: JobRequest) {
+        try {
+            startService(ctx, req)
+        } catch (e: Throwable) {
+            busy = false
+            queuedJobs = (queuedJobs - 1).coerceAtLeast(0)
+            if (req.kind == "asr") TranscriptStore.updateStatus(ctx, req.transcriptId ?: req.jobId, "error", "Не удалось запустить обработку")
+            state.value = JobState(
+                jobId = req.jobId, title = req.title, kind = req.kind, stage = "Ошибка", progress = null,
+                status = "error", message = "Не удалось запустить обработку", transcriptId = req.transcriptId ?: req.jobId,
+            )
+            AppLog.event(ctx, "E", "job_start_failed", "kind=${req.kind} error=${e.javaClass.simpleName}")
+            bump()
+        }
     }
 
     private fun startService(ctx: Context, req: JobRequest) {
@@ -85,8 +127,9 @@ object Processor {
         val id = UUID.randomUUID().toString()
         TranscriptStore.create(ctx, id, title, "FILE", name, "queued")
         val req = JobRequest(id, "asr", "FILE", "TRANSCRIBE", title, name, uri = uri.toString(), transcriptId = id)
+        enqueue(req)
         AppLog.event(ctx, "I", "job_submit", "kind=FILE id=$id")
-        startService(ctx, req)
+        launch(ctx, req)
         bump()
     }
 
@@ -100,8 +143,9 @@ object Processor {
             id, "asr", "LINK", action, link.title, sourceName,
             url = link.url, formatId = formatId, formatExt = formatExt, transcriptId = id
         )
+        enqueue(req)
         AppLog.event(ctx, "I", "job_submit", "kind=LINK action=$action id=$id")
-        startService(ctx, req)
+        launch(ctx, req)
         bump()
     }
 
@@ -111,8 +155,10 @@ object Processor {
             jobId = "fmt-" + UUID.randomUUID().toString(), kind = "format", source = "FORMAT", action = "FORMAT",
             title = t.title, sourceName = t.sourceName, transcriptId = transcriptId,
         )
+        enqueue(req)
         AppLog.event(ctx, "I", "job_submit", "kind=FORMAT id=$transcriptId")
-        startService(ctx, req)
+        launch(ctx, req)
+        bump()
     }
 
     private fun displayName(ctx: Context, uri: Uri): String? = runCatching {
@@ -136,10 +182,9 @@ object Processor {
 
     /** Выполняется в фоновом потоке службы. Все временные файлы удаляются в finally. */
     fun runJob(ctx: Context, req: JobRequest, onState: (JobState) -> Unit) {
-        cancelFlag.set(false)
-        busy = true
-        queuedJobs = (queuedJobs - 1).coerceAtLeast(0)
         val jobId = req.jobId
+        currentJobId = jobId
+        val cancelFlag = cancelRequests.computeIfAbsent(jobId) { AtomicBoolean(false) }
         val transcriptId = req.transcriptId ?: jobId
         val workDir = Storage.jobWorkDir(ctx, jobId)
         val startedAt = android.os.SystemClock.elapsedRealtime()
@@ -181,7 +226,7 @@ object Processor {
             } else {
                 TranscriptStore.updateStatus(ctx, transcriptId, "done")
             }
-            AppLog.event(ctx, "E", "job_failed", "kind=${req.kind} error=${e.javaClass.simpleName} message=${message.take(160)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+            AppLog.event(ctx, "E", "job_failed", "kind=${req.kind} stage=${state.value?.stage?.take(40)} error=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
             emit("Ошибка", null, "", "error", message)
         } finally {
             runCatching { Storage.deleteRecursively(workDir) }
@@ -189,7 +234,8 @@ object Processor {
             runCatching {
                 Storage.workDir(ctx).listFiles()?.filter { it.isDirectory && it.name != jobId && it.listFiles().isNullOrEmpty() }?.forEach { it.delete() }
             }
-            busy = false
+            currentJobId = null
+            cancelRequests.remove(jobId)
             bump()
             if (resultSaved) AppLog.event(ctx, "I", "job_done", "kind=${req.kind} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} availMemMb=${availMemMb(ctx)}")
         }
@@ -218,10 +264,14 @@ object Processor {
             val began = android.os.SystemClock.elapsedRealtime()
             val outcome = YtDlpManager.download(
                 ctx, url, formatId, workDir,
-                onProgress = { percent, eta, _ ->
+                onProgress = { percent, eta, line ->
                     if (cancelled()) throw CancellationException("Отменено")
-                    val detail = if (eta > 0) "$percent% · осталось ~${Storage.formatDuration(eta * 1000)}" else "$percent%"
-                    emit("Скачивание", percent / 100f, detail, "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
+                    val detail = when {
+                        percent <= 0 && line.isNotBlank() -> line
+                        eta > 0 -> "$percent% · осталось ~${Storage.formatDuration(eta * 1000)}"
+                        else -> "$percent%"
+                    }
+                    emit("Скачивание", if (percent > 0) percent / 100f else null, detail, "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
                 },
                 cancelled = { cancelled() },
             )
@@ -259,9 +309,9 @@ object Processor {
             val local = File(workDir, "input.$ext")
             if (parsed.scheme == "content") {
                 val stream = ctx.contentResolver.openInputStream(parsed) ?: throw MediaException("Не удалось открыть выбранный файл")
-                stream.use { src -> local.outputStream().use { dst -> src.copyTo(dst, 1 shl 16) } }
+                stream.use { src -> local.outputStream().use { dst -> copyWithCancel(src, dst, cancelled) } }
             } else {
-                java.io.FileInputStream(inputArg).use { src -> local.outputStream().use { dst -> src.copyTo(dst, 1 shl 16) } }
+                java.io.FileInputStream(inputArg).use { src -> local.outputStream().use { dst -> copyWithCancel(src, dst, cancelled) } }
             }
             if (cancelled()) throw CancellationException("Отменено")
             extract = AudioExtractor.extractPcm(ctx, local.absolutePath, pcmFile, cancelled)
@@ -275,9 +325,9 @@ object Processor {
             AppLog.event(ctx, "I", "audio_ready", "durationMs=$durationMs pcmBytes=${extract.pcmBytes} extractMs=$extractMs")
             val installBegan = android.os.SystemClock.elapsedRealtime()
             emit("Подготовка модели", null, "", "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
-            ModelInstaller.install(ctx) { p ->
+            ModelInstaller.install(ctx, { p ->
                 emit("Установка модели", p, "${(p * 100).toInt()}%", "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
-            }
+            }, cancelled)
             val installMs = android.os.SystemClock.elapsedRealtime() - installBegan
             var tuneMs = 0L
             if (CpuTuning.selected(ctx) == null) {
@@ -289,12 +339,18 @@ object Processor {
             }
             val threads = CpuTuning.selected(ctx) ?: minOf(4, CpuTuning.cores())
             val mode = AppPrefs.segmentation(ctx)
+            if (cancelled()) throw CancellationException("Отменено")
             emit("Загрузка модели", null, "GigaAM-v4 · $threads потоков", "running", null, android.os.SystemClock.elapsedRealtime() - startedAt, 0.0, 0, 0, 0)
             val recognizer = Recognizer(ModelInstaller.target(ctx).absolutePath, ModelInstaller.vocabulary(ctx), threads, noOpt = true)
+            var vad: GigaamVad? = null
+            var transcriber: BatchTranscriber? = null
             try {
-                val vad = if (mode == SegmentationMode.VAD) GigaamVad(Storage.ensureVadInstalled(ctx).absolutePath, minOf(2, threads)) else null
-                BatchTranscriber(recognizer, vad, threads).use { transcriber ->
-                    val outcome: AsrOutcome = transcriber.transcribe(pcm, mode, cancelled) { processed, total, stage ->
+                if (cancelled()) throw CancellationException("Отменено")
+                if (mode == SegmentationMode.VAD) vad = GigaamVad(Storage.ensureVadInstalled(ctx).absolutePath, minOf(2, threads))
+                val activeTr = BatchTranscriber(recognizer, vad, threads)
+                transcriber = activeTr
+                activeTr.use { active ->
+                    val outcome: AsrOutcome = active.transcribe(pcm, mode, cancelled) { processed, total, stage ->
                         val ratio = if (total > 0) (processed.toFloat() / total).coerceIn(0f, 1f) else 0f
                         val speed = if (processed > 0) processed.toDouble() / (android.os.SystemClock.elapsedRealtime() - startedAt - extractMs - installMs - tuneMs).coerceAtLeast(1) else 0.0
                         val detail = "${Storage.formatDuration(processed)} / ${Storage.formatDuration(total)}" + if (speed > 0) " · ${"%.1f".format(speed)}×" else ""
@@ -328,8 +384,20 @@ object Processor {
                     emit("Готово", 1f, "Расшифровка сохранена", "done", null, totalMs, 0.0, 0, 0, 0)
                 }
             } finally {
+                runCatching { transcriber?.close() }
+                if (transcriber == null) runCatching { vad?.close() }
                 runCatching { recognizer.close() }
             }
+        }
+    }
+
+    private fun copyWithCancel(src: java.io.InputStream, dst: java.io.OutputStream, cancelled: () -> Boolean) {
+        val buf = ByteArray(1 shl 16)
+        while (true) {
+            if (cancelled()) throw CancellationException("Отменено")
+            val n = src.read(buf)
+            if (n < 0) break
+            dst.write(buf, 0, n)
         }
     }
 
@@ -365,11 +433,13 @@ object Processor {
 
     private fun humanError(e: Throwable): String {
         val msg = e.message ?: ""
+        val safe = msg.contains("ГБ", true) || msg.contains("свободного места", true) || msg.contains("памят", true) ||
+            msg.contains("Не удалось создать каталог", true) || msg.contains("Повреждён", true) || msg.contains("Некорректный", true) ||
+            msg.contains("Модель", true) || msg.contains("модель", true)
         return when {
-            msg.isNotBlank() && (e is IllegalStateException || e.message!!.contains("ГБ") || msg.contains("памят", true) || msg.contains("места", true)) -> msg
             e is OutOfMemoryError -> "Не хватило памяти. Закройте другие приложения и повторите"
             msg.contains("ENOSPC", true) || msg.contains("no space", true) -> "Недостаточно свободного места"
-            msg.isNotBlank() -> msg.take(200)
+            safe -> msg.take(160)
             else -> "Не удалось обработать запись (${e.javaClass.simpleName})"
         }
     }

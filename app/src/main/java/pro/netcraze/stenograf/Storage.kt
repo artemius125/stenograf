@@ -59,6 +59,17 @@ object Storage {
         }
     }
 
+    /** Подчистка осиротевших временных файлов моделей при запуске (не трогает .download.part для докачки). */
+    fun cleanupOrphans(ctx: Context) {
+        runCatching {
+            val models = modelsDir(ctx)
+            models.listFiles()?.filter { it.name.startsWith(".stage-") || it.name.startsWith(".invalid-") }?.forEach { it.deleteRecursively() }
+            vadDir(ctx).listFiles()?.filter { it.name.startsWith(".vad-") && it.name.endsWith(".tmp") }?.forEach { it.delete() }
+            File(llmDir(ctx), ".import.part").let { if (it.exists()) it.delete() }
+            if (!LlmModel.isInstalled(ctx)) deleteRecursively(File(ctx.cacheDir, "llm"))
+        }
+    }
+
     fun dirSize(dir: File): Long {
         if (!dir.exists()) return 0L
         if (dir.isFile) return dir.length()

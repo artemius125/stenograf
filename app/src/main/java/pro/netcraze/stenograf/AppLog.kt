@@ -45,11 +45,17 @@ object AppLog {
         file(ctx).renameTo(File(dir, "app.1.log"))
     }
 
+    @Synchronized
     fun read(ctx: Context): String {
         val dir = Storage.logsDir(ctx)
-        val files = listOf("app.${KEEP_FILES - 1}.log", "app.2.log", "app.1.log", "app.log").map { File(dir, it) }.filter { it.isFile }
-        if (files.isEmpty()) return ""
-        return files.joinToString("") { it.readText(Charsets.UTF_8) }
+        val names = listOf("app.${KEEP_FILES - 1}.log", "app.2.log", "app.1.log", "app.log")
+        val sb = StringBuilder()
+        for (name in names) {
+            val file = File(dir, name)
+            if (!file.isFile) continue
+            runCatching { sb.append(file.readText(Charsets.UTF_8)) }
+        }
+        return sb.toString()
     }
 
     @Synchronized

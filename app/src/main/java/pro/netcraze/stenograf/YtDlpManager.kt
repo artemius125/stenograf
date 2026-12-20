@@ -43,34 +43,42 @@ object YtDlpManager {
         // через встроенный Python/yt-dlp с download=false: без загрузки файла и без записи на диск.
         val jsonText = try {
             val py = com.chaquo.python.Python.getInstance()
+            val builtins = py.getModule("builtins")
             val ytDlp = py.getModule("yt_dlp")
-            val opts = mapOf(
-                "quiet" to true, "no_warnings" to true, "noplaylist" to true,
-                "skip_download" to true, "socket_timeout" to 20, "extract_flat" to false,
-            )
-            // Chaquopy оборачивает Java Map, а yt-dlp вызывает opts.get(key, default),
-            // поэтому нужен настоящий Python dict.
-            val pyDict = py.getModule("builtins").callAttr("dict")
+            val jsonMod = py.getModule("json")
             try {
-                for ((k, v) in opts) pyDict.callAttr("__setitem__", k, v)
-                val ydl = ytDlp.callAttr("YoutubeDL", pyDict)
+                val opts = mapOf(
+                    "quiet" to true, "no_warnings" to true, "noplaylist" to true,
+                    "skip_download" to true, "socket_timeout" to 20, "extract_flat" to false,
+                )
+                // Chaquopy оборачивает Java Map, а yt-dlp вызывает opts.get(key, default),
+                // поэтому нужен настоящий Python dict.
+                val pyDict = builtins.callAttr("dict")
                 try {
-                    val info = ydl.callAttr("extract_info", url.trim(), false)
+                    for ((k, v) in opts) pyDict.callAttr("__setitem__", k, v)
+                    val ydl = ytDlp.callAttr("YoutubeDL", pyDict)
                     try {
-                        val sanitized = ydl.callAttr("sanitize_info", info)
+                        val info = ydl.callAttr("extract_info", url.trim(), false)
                         try {
-                            py.getModule("json").callAttr("dumps", sanitized).toJava(String::class.java)
-                        } finally { runCatching { sanitized.close() } }
-                    } finally { runCatching { info.close() } }
-                } finally { runCatching { ydl.close() } }
-            } finally { runCatching { pyDict.close() } }
+                            val sanitized = ydl.callAttr("sanitize_info", info)
+                            try {
+                                val dumped = jsonMod.callAttr("dumps", sanitized)
+                                try { dumped.toJava(String::class.java) } finally { runCatching { dumped.close() } }
+                            } finally { runCatching { sanitized.close() } }
+                        } finally { runCatching { info.close() } }
+                    } finally { runCatching { ydl.close() } }
+                } finally { runCatching { pyDict.close() } }
+            } finally {
+                runCatching { jsonMod.close() }
+                runCatching { ytDlp.close() }
+                runCatching { builtins.close() }
+            }
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
         } catch (e: Throwable) {
             val raw = e.message ?: ""
             val human = if (raw.contains("ERROR:", true) || raw.contains("Unsupported URL", true) || raw.contains("Video unavailable", true)) humanError(raw) else humanError(raw.ifBlank { "probe failed" })
-            val safe = raw.replace(Regex("https?://\\S+"), "[url]").replace('\n', ' ').take(220)
-            AppLog.event(ctx, "E", "link_probe_failed", "type=${e.javaClass.simpleName} error=${human.take(80)} detail=$safe elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
+            AppLog.event(ctx, "E", "link_probe_failed", "type=${e.javaClass.simpleName} error=${human.take(80)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
             throw MediaException(human)
         }
         if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
@@ -131,37 +139,83 @@ object YtDlpManager {
 
     data class DownloadOutcome(val file: File, val formatId: String, val ext: String, val elapsedMs: Long)
 
+    class CancelProbe(private val check: () -> Boolean) {
+        fun isCancelled(): Boolean = check()
+    }
+
+    private const val DOWNLOAD_PY = """
+import yt_dlp
+
+def run_download(url, opts, cancel_flag, progress_cb):
+    def hook(d):
+        try:
+            total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+            done = d.get('downloaded_bytes') or 0
+            percent = (done * 100.0 / total) if total else 0.0
+            eta = d.get('eta') or 0
+            line = '' if total else ('%.1f МБ' % (done / 1048576.0))
+            progress_cb.onProgressUpdate(float(percent), int(eta), line)
+        except Exception:
+            pass
+        if cancel_flag.isCancelled():
+            raise yt_dlp.utils.DownloadCancelled('cancelled')
+    opts['progress_hooks'] = [hook]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+"""
+
     fun download(
         ctx: Context, url: String, formatId: String, outDir: File,
         onProgress: (percent: Int, etaSeconds: Long, line: String) -> Unit,
         cancelled: () -> Boolean = { false },
     ): DownloadOutcome {
         ensureInit(ctx)
+        baseRequest(url)
         if (outDir.exists()) outDir.listFiles()?.forEach { it.deleteRecursively() }
         if (!outDir.isDirectory && !outDir.mkdirs()) throw MediaException("Не удалось создать временную папку")
         val began = android.os.SystemClock.elapsedRealtime()
-        val request = baseRequest(url)
-            .setOutputTemplate(File(outDir, "source.%(ext)s").absolutePath)
-            .addOption("-f", formatId)
-            .addOption("--no-playlist")
-            .addOption("--no-warnings")
-            .addOption("--newline")
-            .addOption("--no-part")
-            .addOption("--no-mtime")
-            .addOption("--socket-timeout", "25")
-            .addOption("--retries", "3")
         if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
-        val response = runCatching {
-            YtDlp.execute(request) { percent, eta, line ->
-                onProgress(percent.toInt().coerceIn(0, 100), eta.coerceAtLeast(0), line ?: "")
-            }
-        }.getOrElse { e -> throw MediaException(humanError(e.message ?: "")) }
-        if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
-        if (!response.isSuccess) {
-            val human = humanError(response.errorOutput + "\n" + response.output)
-            AppLog.event(ctx, "E", "link_download_failed", "error=${human.take(80)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
+        // Скачиваем напрямую через встроенный Python/yt-dlp: так работает настоящая отмена
+        // по progress-hook (библиотечный execute() не умеет прерывать загрузку).
+        try {
+            val py = com.chaquo.python.Python.getInstance()
+            val builtins = py.getModule("builtins")
+            val ns = builtins.callAttr("dict")
+            try {
+                builtins.callAttr("exec", DOWNLOAD_PY, ns)
+                val run = ns.callAttr("get", "run_download")
+                try {
+                    val opts = builtins.callAttr("dict")
+                    try {
+                        for ((k, v) in mapOf(
+                            "format" to formatId.trim(),
+                            "outtmpl" to File(outDir, "source.%(ext)s").absolutePath,
+                            "noplaylist" to true, "quiet" to true, "no_warnings" to true,
+                            "noprogress" to true, "nopart" to true, "socket_timeout" to 25, "retries" to 3,
+                        )) opts.callAttr("__setitem__", k, v)
+                        val cb = com.chaquo.python.PyObject.fromJava(dev.ffmpegkit_maintained.ytdlp.DownloadProgressCallback { percent, eta, line ->
+                            onProgress(percent.toInt().coerceIn(0, 100), eta.coerceAtLeast(0), line ?: "")
+                        })
+                        val flag = com.chaquo.python.PyObject.fromJava(CancelProbe(cancelled))
+                        try {
+                            run.callAttr("__call__", url.trim(), opts, flag, cb)
+                        } finally {
+                            runCatching { flag.close() }
+                            runCatching { cb.close() }
+                        }
+                    } finally { runCatching { opts.close() } }
+                } finally { runCatching { run.close() } }
+            } finally { runCatching { ns.close() } }
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
+            val raw = e.message ?: ""
+            val human = humanError(raw)
+            AppLog.event(ctx, "E", "link_download_failed", "error=${human.take(80)} type=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
             throw MediaException(human)
         }
+        if (cancelled()) throw java.util.concurrent.CancellationException("Отменено")
         val file = outDir.listFiles()?.firstOrNull { it.isFile && it.length() > 0 }
             ?: throw MediaException("Сайт не отдал файл для скачивания")
         AppLog.event(ctx, "I", "link_downloaded", "bytes=${file.length()} ext=${file.extension} elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")

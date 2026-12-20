@@ -8,7 +8,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import pro.netcraze.stenograf.engine.AsrSegment
 import java.io.File
-import java.time.Instant
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Locale
+import java.util.concurrent.CancellationException
 
 data class TranscriptSummary(
     val id: String,
@@ -71,13 +74,13 @@ object TranscriptStore {
     fun list(ctx: Context, query: String = ""): List<TranscriptSummary> {
         val db = open(ctx).readableDatabase
         val out = ArrayList<TranscriptSummary>()
-        val q = query.trim().lowercase()
+        val q = query.trim().lowercase(Locale.ROOT)
         val cursor = if (q.isEmpty()) {
             db.rawQuery("SELECT id,title,created_at,duration_ms,source_type,source_name,status,has_ai,error FROM transcripts ORDER BY created_at DESC", null)
         } else {
             val words = q.split(Regex("\\s+")).filter { it.isNotEmpty() }.take(8)
-            val clause = words.joinToString(" AND ") { "search_text LIKE ?" }
-            val args = words.map { "%$it%" }.toTypedArray()
+            val clause = words.joinToString(" AND ") { "search_text LIKE ? ESCAPE '\\'" }
+            val args = words.map { "%" + it.replace("\\\\", "\\\\\\\\").replace("%", "\\\\%").replace("_", "\\\\_") + "%" }.toTypedArray()
             db.rawQuery(
                 "SELECT id,title,created_at,duration_ms,source_type,source_name,status,has_ai,error FROM transcripts WHERE $clause ORDER BY created_at DESC",
                 args
@@ -98,6 +101,7 @@ object TranscriptStore {
     fun summary(ctx: Context, id: String): TranscriptSummary? =
         list(ctx).firstOrNull { it.id == id }
 
+    @Synchronized
     fun create(ctx: Context, id: String, title: String, sourceType: String, sourceName: String, status: String = "queued"): TranscriptSummary {
         val now = System.currentTimeMillis()
         val values = ContentValues().apply {
@@ -111,16 +115,19 @@ object TranscriptStore {
         return TranscriptSummary(id, title, now, 0, sourceType, sourceName, status, false, null)
     }
 
+    @Synchronized
     fun updateStatus(ctx: Context, id: String, status: String, error: String? = null, durationMs: Long? = null) {
         val values = ContentValues().apply { put("status", status); if (error != null) put("error", error) else putNull("error"); if (durationMs != null) put("duration_ms", durationMs) }
         open(ctx).writableDatabase.update("transcripts", values, "id=?", arrayOf(id))
     }
 
+    @Synchronized
     fun setDuration(ctx: Context, id: String, durationMs: Long) {
         open(ctx).writableDatabase.update("transcripts", ContentValues().apply { put("duration_ms", durationMs) }, "id=?", arrayOf(id))
         updateMeta(ctx, id) { it.put("durationMs", durationMs) }
     }
 
+    @Synchronized
     fun updateTitle(ctx: Context, id: String, title: String) {
         val db = open(ctx).writableDatabase
         db.update("transcripts", ContentValues().apply { put("title", title) }, "id=?", arrayOf(id))
@@ -128,38 +135,65 @@ object TranscriptStore {
         refreshSearch(ctx, id)
     }
 
+    private fun writeAtomic(file: File, text: String) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, ".${file.name}.tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        try {
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Exception) {
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    @Synchronized
     fun saveResult(
         ctx: Context, id: String, outcome: pro.netcraze.stenograf.engine.AsrOutcome,
         formatted: String, title: String, sourceUrl: String?, metrics: JSONObject,
     ) {
         val dir = Storage.transcriptDir(ctx, id).apply { mkdirs() }
-        File(dir, "original.md").writeText(outcome.text, Charsets.UTF_8)
-        File(dir, "formatted.md").writeText(formatted, Charsets.UTF_8)
+        writeAtomic(File(dir, "original.md"), outcome.text)
+        writeAtomic(File(dir, "formatted.md"), formatted)
         val segs = JSONArray()
         for (s in outcome.segments) segs.put(JSONObject().apply { put("startMs", s.startMs); put("endMs", s.endMs); put("text", s.text) })
-        File(dir, "segments.json").writeText(segs.toString(), Charsets.UTF_8)
+        writeAtomic(File(dir, "segments.json"), segs.toString())
         val meta = JSONObject().apply {
             put("id", id); put("title", title); put("createdAt", System.currentTimeMillis())
             put("durationMs", outcome.durationMs); put("sourceUrl", sourceUrl ?: JSONObject.NULL)
             put("segmentation", outcome.mode.name); put("words", outcome.words.size)
             put("segments", outcome.segments.size); put("metrics", metrics)
         }
-        File(dir, "meta.json").writeText(meta.toString(1), Charsets.UTF_8)
+        writeAtomic(File(dir, "meta.json"), meta.toString(1))
+        File(dir, "structured.md").delete()
         val db = open(ctx).writableDatabase
-        db.update("transcripts", ContentValues().apply {
+        val updated = db.update("transcripts", ContentValues().apply {
             put("status", "done"); put("duration_ms", outcome.durationMs); putNull("error"); put("has_ai", 0)
         }, "id=?", arrayOf(id))
+        if (updated == 0) {
+            Storage.deleteRecursively(dir)
+            throw CancellationException("Расшифровка удалена")
+        }
         refreshSearch(ctx, id)
     }
 
+    @Synchronized
     fun saveAi(ctx: Context, id: String, aiText: String, aiModel: String) {
+        val db = open(ctx).writableDatabase
+        var exists = false
+        db.rawQuery("SELECT 1 FROM transcripts WHERE id=?", arrayOf(id)).use { exists = it.moveToFirst() }
+        if (!exists) throw CancellationException("Расшифровка удалена")
         val dir = Storage.transcriptDir(ctx, id).apply { mkdirs() }
-        File(dir, "structured.md").writeText(aiText, Charsets.UTF_8)
+        writeAtomic(File(dir, "structured.md"), aiText)
+        val updated = db.update("transcripts", ContentValues().apply { put("has_ai", 1); put("status", "done") }, "id=?", arrayOf(id))
+        if (updated == 0) {
+            Storage.deleteRecursively(dir)
+            throw CancellationException("Расшифровка удалена")
+        }
         updateMeta(ctx, id) { it.put("aiModel", aiModel).put("aiAt", System.currentTimeMillis()) }
-        open(ctx).writableDatabase.update("transcripts", ContentValues().apply { put("has_ai", 1); put("status", "done") }, "id=?", arrayOf(id))
         refreshSearch(ctx, id)
     }
 
+    @Synchronized
     fun clearAi(ctx: Context, id: String) {
         val dir = Storage.transcriptDir(ctx, id)
         File(dir, "structured.md").delete()
@@ -173,7 +207,7 @@ object TranscriptStore {
         val text = buildString {
             append(t.title).append('\n').append(t.originalText).append('\n').append(t.formattedText)
             if (!t.aiText.isNullOrBlank()) append('\n').append(t.aiText)
-        }.lowercase().take(MAX_SEARCH_CHARS)
+        }.lowercase(Locale.ROOT).take(MAX_SEARCH_CHARS)
         open(ctx).writableDatabase.update("transcripts", ContentValues().apply { put("search_text", text) }, "id=?", arrayOf(id))
     }
 
@@ -190,7 +224,7 @@ object TranscriptStore {
         val meta = runCatching { JSONObject(File(dir, "meta.json").readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
         val original = File(dir, "original.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else "" }
         val formatted = File(dir, "formatted.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else original }
-        val ai = File(dir, "structured.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else null }
+        val ai = if (b.hasAi) File(dir, "structured.md").let { if (it.isFile) it.readText(Charsets.UTF_8) else null } else null
         val segs = ArrayList<AsrSegment>()
         runCatching {
             val arr = JSONArray(File(dir, "segments.json").readText(Charsets.UTF_8))
@@ -208,13 +242,15 @@ object TranscriptStore {
         )
     }
 
+    @Synchronized
     private fun updateMeta(ctx: Context, id: String, change: (JSONObject) -> Unit) {
         val file = File(Storage.transcriptDir(ctx, id), "meta.json")
         val json = runCatching { if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else JSONObject() }.getOrElse { JSONObject() }
         change(json)
-        runCatching { file.parentFile?.mkdirs(); file.writeText(json.toString(1), Charsets.UTF_8) }
+        runCatching { writeAtomic(file, json.toString(1)) }
     }
 
+    @Synchronized
     fun delete(ctx: Context, id: String) {
         val db = open(ctx).writableDatabase
         db.beginTransaction()
@@ -223,13 +259,17 @@ object TranscriptStore {
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         Storage.deleteRecursively(Storage.transcriptDir(ctx, id))
+        runCatching { db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)") }
     }
 
+    @Synchronized
     fun deleteAll(ctx: Context) {
         val db = open(ctx).writableDatabase
         db.beginTransaction()
         try { db.delete("transcripts", null, null); db.setTransactionSuccessful() } finally { db.endTransaction() }
         Storage.deleteRecursively(Storage.transcriptsDir(ctx))
+        runCatching { db.execSQL("PRAGMA wal_checkpoint(TRUNCATE)") }
+        runCatching { db.execSQL("VACUUM") }
     }
 
     fun metricsOf(ctx: Context, id: String): JSONObject {
@@ -237,6 +277,7 @@ object TranscriptStore {
         return runCatching { JSONObject(file.readText(Charsets.UTF_8)).optJSONObject("metrics") ?: JSONObject() }.getOrElse { JSONObject() }
     }
 
+    @Synchronized
     fun putMetric(ctx: Context, id: String, key: String, value: Any?) {
         updateMeta(ctx, id) { meta ->
             val m = meta.optJSONObject("metrics") ?: JSONObject()
@@ -246,6 +287,7 @@ object TranscriptStore {
     }
 
     /** Приводит хранилище в согласованное состояние после сбоя/перезапуска. Вызывать при отсутствии активной обработки. */
+    @Synchronized
     fun reconcile(ctx: Context): Int {
         var fixed = 0
         val dir = Storage.transcriptsDir(ctx)
@@ -260,6 +302,15 @@ object TranscriptStore {
         fixed += db.update("transcripts", cv, "status IN ('queued','processing')", null)
         // Папки без записи в БД.
         for (id in idsOnDisk - list(ctx).map { it.id }.toSet()) { Storage.deleteRecursively(File(dir, id)); fixed++ }
+        // Согласованность флага оформления и файла structured.md.
+        for (s in list(ctx)) {
+            val f = File(Storage.transcriptDir(ctx, s.id), "structured.md")
+            if (s.hasAi && (!f.isFile || f.length() == 0L)) {
+                fixed += db.update("transcripts", ContentValues().apply { put("has_ai", 0) }, "id=?", arrayOf(s.id))
+            } else if (!s.hasAi && f.exists()) {
+                f.delete(); fixed++
+            }
+        }
         return fixed
     }
 }
